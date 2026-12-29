@@ -1,22 +1,22 @@
 ---
 name: skill-audit
-description: Audit installed Agent SKILL.md packs and optional local session transcripts to measure resident vs on-demand token bloat, trigger collisions, zombie skills, duplicate reads, and semantic rule conflicts. Use when cleaning up, optimizing, or debugging overlapping Agent skills.
+description: Audit installed Agent SKILL.md packs and optional local session transcripts to estimate resident vs on-demand token inventory, trigger collisions, duplicate names/reads, unobserved skills, and rule conflicts. Use when reviewing, organizing, or debugging overlapping Agent skills.
 ---
 
 # skill-audit
 
-Run deterministic local health checks on the user's Agent `SKILL.md` directories before making cleanup or merge recommendations.
+Run read-only local health checks on the user's Agent `SKILL.md` directories. Never auto-delete or modify user skills.
 
 ## Workflow
 1. Run the local CLI (purely offline by default — no data leaves the machine):
    ```bash
    python -m skill_audit scan <skills_dir> --logs <optional_logs_dir> --provider heuristic --format md
    ```
-2. Review the output sections:
-   - **Resident catalog tokens**: cost paid on *every* turn.
-   - **On-demand body tokens**: cost paid only when triggered.
-   - **Zombie skills**: installed skills with 0 reads across scanned sessions.
-   - **Duplicate reads / co-loaded pairs**: real runtime token waste.
-   - **Trigger collisions & conflicts**: inspect flagged pairs carefully before recommending deletion.
-3. Only send short skill rule excerpts (never full chat logs or user code) to an LLM if running `--provider ollama` or `--provider openai`.
-4. Present a concise cleanup plan distinguishing **safe-to-remove zombies**, **merge candidates (`redundant`)**, **true rule clashes (`conflict`)**, and **distinct-scope pairs (`complementary`)**.
+2. Review the output sections carefully:
+   - **Inventory by source root**: estimated catalog vs on-demand body tokens (not a guaranteed single-turn bill).
+   - **Duplicate skill name groups**: inspect exact paths and `identical_content` before removing duplicates.
+   - **Log analysis status**: check whether status is `valid`, `insufficient_data`, or `not_analyzed`.
+   - **Unobserved skills**: 0 loads in the scanned window does *not* imply safe deletion (rare safety/migration skills may simply not appear in short windows).
+   - **Same-range duplicate reads / session co-occurrence**: verify context compaction or pipeline roles before treating as waste.
+3. For optional semantic conflict checks (`--provider ollama` or `--provider openai`), only policy-rich excerpts are sent (never full chat logs or user code). Use `--review-mode debate` for independent Prosecutor/Defender/Judge review on ambiguous pairs.
+4. Always present actionable findings as manual review recommendations (`resolve_conflict`, `manual_review`, or `keep_observe`).

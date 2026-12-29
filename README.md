@@ -1,78 +1,70 @@
 # skill-audit
 
-A local-first **static linter + dynamic runtime profiler** for Agent `SKILL.md` packs.
+A read-only, local-first **static linter + dynamic runtime profiler** for Agent `SKILL.md` packs.
 
-As developers install dozens of skills from marketplaces, three real problems appear:
-1. **Catalog bloat**: Even with lazy loading, every skill keeps its `name` + `description` resident on *every* turn.
-2. **Trigger collisions & duplicate reads**: Overlapping descriptions cause agents to load the wrong skill or read multiple redundant skills in one session.
-3. **Contradicting instructions**: Conflicting rules loaded together (e.g. *always ask* vs *fully autonomous*) degrade agent reliability.
+As developers install dozens of skills from marketplaces, three practical problems appear:
+1. **Catalog bloat**: Even with lazy loading, each registered skill keeps its `name` + `description` resident in the prompt catalog.
+2. **Trigger collisions & duplicate copies**: Overlapping descriptions and same-name copies across plugin folders make selection noisier and can trigger duplicate loads.
+3. **Rule conflicts**: Contradicting instructions loaded together (e.g. *always ask* vs *fully autonomous* on the same target) reduce agent reliability.
 
-`skill-audit` audits your local `skills/` directory (and optional local session logs) to measure **resident vs on-demand tokens**, catch **zombies & duplicate reads**, and classify suspect pairs into **`conflict` / `redundant` / `complementary`** with scope-aware evidence.
+`skill-audit` audits local `skills/` directories (and optional JSONL session logs) to produce **per-root token inventory**, **dual-channel candidate recall** (text overlap + opposing policy hints), **event-deduplicated log observations**, and **grounded conflict review** (`heuristic`, single-pass LLM, or independent Stage 3 Prosecutor/Defender/Judge debate).
 
-## How It Works
+## Architecture
 
 ```mermaid
 flowchart LR
-    S["SKILL.md dirs"] --> A["Static Scanner<br/>(resident vs body tokens + TF-IDF overlap)"]
-    L["Optional local logs<br/>(Antigravity / JSONL)"] --> P["Runtime Profiler<br/>(zombies, duplicate reads, co-loads)"]
-    A -->|"Top-K suspect pairs only"| C["Conflict Classifier<br/>(heuristic / Ollama / OpenAI)"]
-    P --> R["Audit Report (Markdown / JSON)"]
+    S["SKILL.md roots"] --> A["Stage 1: Static Scanner<br/>(BOM/YAML, CJK 2-gram, dual-channel recall)"]
+    L["Optional local JSONL logs"] --> P["Stage 2: Runtime Profiler<br/>(valid vs insufficient_data, event dedup, spans)"]
+    A -->|"Top-K by canonical path"| C["Stage 3: Conflict Review<br/>(heuristic / LLM / independent debate)"]
+    P --> R["Read-Only Report (MD / JSON)"]
     C --> R
 ```
 
-- **Local-first & privacy-safe**: Default scanning and log profiling run 100% offline in Python — no data leaves your machine. When using `--provider ollama` (e.g. local `qwen3:4b`), semantic conflict judging stays completely offline too. When using a cloud `--provider openai`, only short skill rule excerpts are sent (never full chat logs or user code).
-- **Two-stage efficiency**: Only Top-K overlapping candidate pairs are sent to the semantic judge, saving ~90% of unnecessary LLM calls.
-- **Dual format**: Works as a standalone Python CLI (`pyproject.toml`) **and** as a reusable Agent Skill ([SKILL.md](SKILL.md)).
+- **Read-only & local-first**: Default scanning and log profiling run 100% offline with Python stdlib — zero network calls and no automatic deletion of user skills.
+- **No silent overwrites or disguised fallbacks**: `--out` refuses to overwrite any input path; strict JSON validation rejects duplicate keys, `NaN`/`Infinity`, booleans as confidence, and swapped/fabricated quotes; all LLM/SDK failures downgrade explicitly to `is_fallback=true` + `keep_observe`.
+- **Safe action separation**: Similarity alone never emits destructive `remove_or_merge` suggestions. Actions are strictly `resolve_conflict`, `manual_review`, or `keep_observe`.
 
-## Real Scan Example (44 local `SKILL.md` files)
+## Installation (Clean Environment)
 
-Tested read-only on a real local Antigravity skill setup (`44` skills discovered):
-- **Resident catalog tokens (paid every turn)**: **`3,555 tokens`** (vs `89,035` total on-demand body tokens)
-- **Duplicate skill names found**: `swarm` (×3), `twg-setup` (×2)
-- **Bloated descriptions flagged**: `chrome-extensions` (`220 tok` resident / `6,337 tok` body), `modern-web-guidance` (`220 tok`), `plugin` (`160 tok` / `5,405 tok`)
-- **Top trigger collision clusters**:
-  - `hyperframes-to-invideo` ↔ `remotion-to-invideo` (score `0.792`, desc Jaccard `0.882`)
-  - `higgsfield-to-invideo` ↔ `runway-to-invideo` (score `0.776`, desc Jaccard `0.867`)
-  - `magnific-to-invideo` ↔ `runway-to-invideo` (score `0.773`, desc Jaccard `0.867`)
+```bash
+# Core offline CLI (zero mandatory third-party deps)
+python -m pip install -e .
 
-## Conflict Detector Benchmark (`benchmarks/skill_pairs.jsonl`, `n=20`)
-
-The starter benchmark includes 7 `conflict`, 6 `redundant`, and 7 `complementary` pairs — including **scope-trap false-positive tests** (`p14`: read-only production DB vs auto-fix CSS; `p17`: skip tests in HTML prototype vs mandatory tests in backend auth).
-
-| Detector | Model | n | Accuracy | Conflict Precision | Conflict Recall | Conflict FPR |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `heuristic` (offline rules) | — | 20 | **80.0%** (16/20) | **77.8%** | **100.0%** | **15.4%** |
-| `ollama` (local LLM judge) | `qwen3:4b` | 20 | **100.0%** (20/20) | **100.0%** | **100.0%** | **0.0%** |
-
-*Honest note: `n=20` is a starter diagnostic set. Expanding to 100+ messy real-world GitHub skill pairs is the next priority to stress-test edge cases.*
+# Optional extras
+python -m pip install -e ".[yaml]"      # Strict PyYAML frontmatter parsing
+python -m pip install -e ".[tiktoken]"  # Cached cl100k_base token counting
+python -m pip install -e ".[llm]"       # Ollama / OpenAI-compatible judge
+python -m pip install -e ".[all]"
+```
 
 ## Quick Start
 
 ```bash
-# Install locally (or run with PYTHONPATH=src)
-uv pip install -e .
+# 1. Pure offline scan + sample log profile
+PYTHONPATH=src python -m skill_audit scan ./path/to/skills --logs examples/sample_sessions.jsonl --provider heuristic --format md
 
-# 1. Pure offline scan + runtime profiling on sample logs
-python -m skill_audit scan ./path/to/skills --logs examples/sample_sessions.jsonl --provider heuristic --format md
+# 2. Scan with local Ollama semantic judge (100% offline)
+PYTHONPATH=src python -m skill_audit scan ./path/to/skills --provider ollama --model qwen3:4b --review-mode debate --out reports/audit.md
 
-# 2. Scan with local Ollama semantic conflict judge (100% offline)
-python -m skill_audit scan ./path/to/skills --provider ollama --model qwen3:4b --out reports/audit.md
+# 3. Run the offline regression suite (no LLM or private logs required)
+PYTHONPATH=src python -m unittest discover -s tests -v
 
-# 3. Run the 20-pair conflict benchmark
-python -m skill_audit eval --benchmark benchmarks/skill_pairs.jsonl --provider heuristic
-python -m skill_audit eval --benchmark benchmarks/skill_pairs.jsonl --provider ollama --model qwen3:4b
+# 4. Evaluate on the original 20-pair diagnostic set
+PYTHONPATH=src python -m skill_audit eval --benchmark benchmarks/skill_pairs.jsonl --provider heuristic
 ```
 
-### Generic Log Format (`.jsonl`)
-```json
-{"session_id": "demo_01", "skills_loaded": ["pdf-reader", "pdf-reader", "python-linter-check"]}
-```
-Antigravity `transcript.jsonl` files (containing `read_file` calls targeting `SKILL.md`) are also parsed automatically.
+## Benchmark History (Kept Strictly Separate)
 
-## Roadmap
-- [x] Static `SKILL.md` scanner (resident vs on-demand tokens, TF-IDF + Jaccard trigger collision)
-- [x] Dynamic transcript profiler (Antigravity + generic JSONL: zombies, duplicate reads, co-loads)
-- [x] Two-stage conflict detector (`heuristic`, `ollama`, `openai`) + 20-pair benchmark
-- [x] Verified on 44 real local skills (`3,555` resident tok/turn, real duplicate & collision clusters)
-- [ ] Add log adapters for Claude Code & Codex session histories
-- [ ] Expand labeled conflict benchmark from 20 to 100+ real-world GitHub skill pairs
+| Version | Detector | Set | n | Accuracy | Conflict Prec / Rec / FPR | Notes |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- |
+| Historical v0.1 | `heuristic` | `skill_pairs.jsonl` | 20 | 80.0% (16/20) | 77.8% / 100.0% / 15.4% | Pre-scope-gating |
+| Historical v0.1 | `ollama/qwen3:4b` (single) | `skill_pairs.jsonl` | 20 | 100.0% (20/20) | 100.0% / 100.0% / 0.0% | Historical single-pass run (circular starter set) |
+| Audit baseline | `heuristic` | `skill_pairs.jsonl` | 20 | 90.0% (18/20) | 100.0% / 100.0% / 0.0% | Missed `p08`/`p13`; F01 rewrites broke 7/7 |
+| **Current v0.2** | `heuristic` | `skill_pairs.jsonl` | 20 | **90.0%** (18/20) | **100.0% / 100.0% / 0.0%** | **0 `remove_or_merge` actions**; verified via unit + CLI tests |
+
+*Honest limitation*: `benchmarks/skill_pairs.jsonl` (`n=20`) is a small, English-only starter diagnostic set. Real-world holdout evaluation with live `qwen3:4b` Single vs Debate on `n=100+` independent pairs (`E03`) has not been executed yet.
+
+## Privacy & Output Safety
+- Default JSON output omits full `SKILL.md` bodies unless `--include-body` is explicitly passed.
+- Markdown tables escape `|`, `` ` ``, newlines, and HTML brackets in untrusted skill content.
+- `unobserved_skills` reflects 0 loads in the scanned window only — never a claim that a skill is safe to delete.

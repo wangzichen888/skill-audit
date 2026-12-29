@@ -1,9 +1,15 @@
 [project]
 name = "skill-audit"
-version = "0.1.0"
-description = "Static + dynamic health auditor for Agent SKILL.md packs: resident vs on-demand token billing, trigger collision risk, zombie skills, duplicate reads, and semantic conflict detection."
+version = "0.2.0"
+description = "Static linter & dynamic runtime profiler for Agent SKILL.md packs: resident vs on-demand token inventory, dual-channel collision recall, unobserved skills, and grounded conflict review."
 readme = "README.md"
 requires-python = ">=3.10"
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+tiktoken = ["tiktoken>=0.7"]
+llm = ["openai>=1.40"]
+all = ["PyYAML>=6.0", "tiktoken>=0.7", "openai>=1.40"]
 
 [project.scripts]
 skill-audit = "skill_audit.cli:main"

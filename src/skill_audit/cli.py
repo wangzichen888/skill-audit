@@ -3,133 +3,346 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import math
+import os
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .conflicts import classify_pair_heuristic, classify_pair_llm
-from .profiler import profile_logs
+from .conflicts import classify_pair_debate, classify_pair_heuristic, classify_pair_llm
+from .profiler import _collect_jsonl_files, profile_logs
 from .scanner import scan_skills
 
 
-def _render_markdown(report: dict[str, Any]) -> str:
+def _md_escape(val: Any) -> str:
+    """Escape untrusted text for safe Markdown table cells (M02)."""
+    text = str(val or "").replace("\r", " ").replace("\n", " ")
+    text = html.escape(text, quote=False)
+    text = text.replace("|", "\\|").replace("`", "\\`")
+    return text
+
+
+def _canon_path(p: Path) -> str:
+    resolved = str(p.resolve())
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
+    sep = "<->" if ascii_mode else "↔"
     lines: list[str] = []
     lines.append("# Skill Audit Report")
     lines.append("")
     lines.append("## Summary")
-    lines.append(f"- **Skills discovered**: `{report['skill_count']}`")
-    lines.append(f"- **Resident catalog tokens (every turn)**: `{report['total_resident_tokens']}`")
-    lines.append(f"- **Total on-demand body tokens**: `{report['total_body_tokens']}`")
+    lines.append(
+        f"- **Discovered skill files**: `{report['skill_count']}` "
+        f"(unique names: `{report['unique_skill_names']}`, tokenizer: `{report['tokenizer']}`)"
+    )
+    if report.get("skipped_excluded_dirs", 0):
+        lines.append(f"- **Excluded backup/cache/marketplace dirs**: `{report['skipped_excluded_dirs']}`")
+    lines.append(
+        f"- **Estimated resident catalog inventory**: `{report['total_resident_tokens']}` tok "
+        f"(sum across discovered roots — NOT a guaranteed single-turn bill)"
+    )
+    lines.append(f"- **Estimated on-demand body inventory**: `{report['total_body_tokens']}` tok")
+    th = report.get("thresholds", {})
+    lines.append(
+        f"- **Thresholds**: collision=`{th.get('collision_threshold')}`, "
+        f"resident>`{th.get('max_resident_tokens')}`, "
+        f"body>`{th.get('max_body_tokens')}` / <`{th.get('min_body_tokens')}`"
+    )
+
+    cstats = report.get("collision_stats")
+    if cstats:
+        lines.append(
+            f"- **Candidate funnel**: `{cstats['total_pairs']}` pairs -> "
+            f"`{cstats['after_recall']}` recalled "
+            f"(text=`{cstats['text_overlap_hits']}`, policy=`{cstats['policy_hint_hits']}`) -> "
+            f"`{cstats['selected']}` selected "
+            f"(family_capped=`{cstats['family_capped']}`, top_k_capped=`{cstats['top_k_capped']}`)"
+        )
+
     if report["duplicate_names"]:
-        lines.append(f"- **Duplicate skill names**: {', '.join(f'`{n}`' for n in report['duplicate_names'])}")
+        lines.append(
+            f"- **Duplicate skill names**: "
+            f"{', '.join(f'`{_md_escape(n)}`' for n in report['duplicate_names'])}"
+        )
 
     prof = report.get("profile")
-    if prof:
-        lines.append(f"- **Sessions scanned**: `{prof['sessions_scanned']}` (`{prof['total_skill_reads']}` skill reads)")
+    if prof is None:
+        lines.append("- **Log analysis status**: `not_analyzed` (`--logs` not provided)")
+    elif prof["status"] == "insufficient_data":
         lines.append(
-            f"- **Zombie skills (0 loads)**: `{len(prof['zombie_skills'])}` "
-            f"(wasting **`{prof['wasted_resident_tokens']}`** resident tokens per turn)"
+            f"- **Log analysis status**: `insufficient_data` "
+            f"(files=`{prof['input_files']}`, valid_lines=`{prof['valid_lines']}`, "
+            f"parse_errors=`{prof['parse_errors']}`, recognized_events=`{prof['recognized_events']}`)"
         )
-        lines.append(f"- **Duplicate reads in same session**: `{len(prof['duplicate_reads'])}`")
+    else:
+        lines.append(
+            f"- **Log analysis status**: `valid` "
+            f"(sessions_with_events=`{prof['sessions_scanned']}`, skill_reads=`{prof['total_skill_reads']}`, "
+            f"deduped_events=`{prof['deduped_events']}`, skipped_shadow_logs=`{prof['skipped_shadow_logs']}`, "
+            f"failed_attempts=`{prof['failed_attempts']}`, ambiguous_reads=`{prof['ambiguous_reads']}`)"
+        )
+        lines.append(
+            f"- **Unobserved skill files**: `{len(prof['unobserved_skill_paths'])}` / `{report['skill_count']}` "
+            f"(unobserved unique names: `{len(prof['unobserved_skills'])}`, "
+            f"resident inventory: `{prof['unobserved_resident_tokens']}` tok — never auto-delete based on 0 loads)"
+        )
+        lines.append(f"- **Same-range duplicate reads**: `{len(prof['duplicate_reads'])}`")
+        if prof.get("total_unmatched_reads", 0):
+            lines.append(f"- **External/unmatched skill reads**: `{prof['total_unmatched_reads']}`")
+
+    if len(report.get("by_root", {})) > 1:
+        lines.append("")
+        lines.append("## Inventory by Source Root")
+        lines.append("| Root | Skills | Resident Tok | Body Tok |")
+        lines.append("| :--- | ---: | ---: | ---: |")
+        for root_path, stats in report["by_root"].items():
+            lines.append(
+                f"| `{_md_escape(root_path)}` | {stats['skill_count']} | "
+                f"{stats['resident_tokens']} | {stats['body_tokens']} |"
+            )
+
+    if report.get("duplicate_groups"):
+        lines.append("")
+        lines.append("## Duplicate Skill Name Groups")
+        lines.append("| Skill | Copies | Identical Content | Paths |")
+        lines.append("| :--- | ---: | :--- | :--- |")
+        for g in report["duplicate_groups"]:
+            paths_str = "<br>".join(f"`{_md_escape(p)}`" for p in g["paths"])
+            lines.append(
+                f"| `{_md_escape(g['name'])}` | {g['count']} | `{g['identical_content']}` | {paths_str} |"
+            )
 
     lines.append("")
     lines.append("## Top Skills by Resident Catalog Cost")
-    lines.append("| Skill | Resident Tok | Body Tok | Loads | Warnings |")
+    lines.append("| Skill | Resident Tok | Body Tok | Loads (by path) | Warnings |")
     lines.append("| :--- | ---: | ---: | ---: | :--- |")
-    loads = prof["load_counts"] if prof else {}
+    loads_by_path = prof["load_counts_by_path"] if (prof and prof["status"] == "valid") else {}
     top_skills = sorted(report["skills"], key=lambda s: s["resident_tokens"], reverse=True)[:15]
     for s in top_skills:
-        w = ", ".join(s["warnings"]) if s["warnings"] else "-"
-        ld = str(loads.get(s["name"], 0)) if prof else "-"
-        lines.append(f"| `{s['name']}` | {s['resident_tokens']} | {s['body_tokens']} | {ld} | {w} |")
+        w = _md_escape(", ".join(s["warnings"])) if s["warnings"] else "-"
+        ld = str(loads_by_path.get(s["path"], 0)) if (prof and prof["status"] == "valid") else "-"
+        lines.append(
+            f"| `{_md_escape(s['name'])}` | {s['resident_tokens']} | {s['body_tokens']} | {ld} | {w} |"
+        )
 
     if report["collisions"]:
         lines.append("")
-        lines.append("## Trigger Collision & Overlap Candidates")
-        lines.append("| Pair | Score | Desc Cos | Desc Jac | Shared Keywords |")
-        lines.append("| :--- | ---: | ---: | ---: | :--- |")
+        lines.append("## Candidate Pairs (Text Overlap + Opposing Policy Recall)")
+        lines.append("| Pair | Score | Channels | Desc Cos | Desc Jac | Shared Keywords |")
+        lines.append("| :--- | ---: | :--- | ---: | ---: | :--- |")
         for c in report["collisions"]:
-            kw = ", ".join(c["shared_keywords"][:5])
+            kw = _md_escape(", ".join(c["shared_keywords"][:5]))
+            ch = ",".join(c.get("channels", ["text_overlap"]))
             lines.append(
-                f"| `{c['skill_a']}` ↔ `{c['skill_b']}` | {c['score']:.3f} | "
-                f"{c['desc_cosine']:.3f} | {c['desc_jaccard']:.3f} | {kw} |"
+                f"| `{_md_escape(c['skill_a'])}` {sep} `{_md_escape(c['skill_b'])}` | "
+                f"{c['score']:.3f} | `{ch}` | {c['desc_cosine']:.3f} | {c['desc_jaccard']:.3f} | {kw} |"
             )
 
     if report.get("verdicts"):
         lines.append("")
         lines.append("## Semantic Conflict / Redundancy Verdicts")
-        lines.append("| Pair | Verdict | Conf | Reason |")
-        lines.append("| :--- | :--- | ---: | :--- |")
+        lines.append("| Pair | Verdict | Action | Conf | Method | Reason |")
+        lines.append("| :--- | :--- | :--- | ---: | :--- | :--- |")
         for v in report["verdicts"]:
+            fb = " (fallback)" if v.get("is_fallback") else ""
             lines.append(
-                f"| `{v['skill_a']}` ↔ `{v['skill_b']}` | **`{v['label']}`** | "
-                f"{v['confidence']:.2f} | {v['reason']} |"
+                f"| `{_md_escape(v['skill_a'])}` {sep} `{_md_escape(v['skill_b'])}` | "
+                f"**`{v['label']}`** | `{v.get('action', 'keep_observe')}` | "
+                f"{v['confidence']:.2f} | `{_md_escape(v.get('method', 'heuristic'))}`{fb} | "
+                f"{_md_escape(v['reason'])} |"
             )
 
-    if prof and prof["duplicate_reads"]:
+        debates = [v for v in report["verdicts"] if v.get("prosecutor_point") or v.get("defender_point")]
+        if debates:
+            lines.append("")
+            lines.append("### Stage 3 Adversarial Review Notes")
+            for v in debates:
+                lines.append(
+                    f"- **`{_md_escape(v['skill_a'])}` {sep} `{_md_escape(v['skill_b'])}`** "
+                    f"-> `{v['label']}` / `{v['action']}`"
+                )
+                if v.get("prosecutor_point"):
+                    lines.append(f"  - *Prosecutor*: {_md_escape(v['prosecutor_point'])}")
+                if v.get("defender_point"):
+                    lines.append(f"  - *Defender*: {_md_escape(v['defender_point'])}")
+
+    if prof and prof["status"] == "valid" and prof["duplicate_reads"]:
         lines.append("")
-        lines.append("## Duplicate Reads Detected")
+        lines.append("## Duplicate Reads Detected (Same Path & Range)")
         for d in prof["duplicate_reads"][:10]:
-            lines.append(f"- Session `{d['session_id']}`: `{d['skill']}` read **{d['reads']}x**")
+            lines.append(
+                f"- Session `{_md_escape(d['session_id'])}`: `{_md_escape(d['skill'])}` "
+                f"read **{d['reads']}x** (`{d.get('range_kind')}` {d.get('range')})"
+            )
 
-    if prof and prof["co_loaded_pairs"]:
+    if prof and prof["status"] == "valid" and prof["co_loaded_pairs"]:
         lines.append("")
-        lines.append("## Co-Loaded Skill Pairs")
+        lines.append("## Session Co-Occurrence Pairs (Not Necessarily Redundant)")
         for cp in prof["co_loaded_pairs"][:10]:
-            lines.append(f"- `{cp['skill_a']}` + `{cp['skill_b']}`: `{cp['sessions']}` session(s)")
+            lines.append(
+                f"- `{_md_escape(cp['skill_a'])}` + `{_md_escape(cp['skill_b'])}`: "
+                f"`{cp['co_occurrence_sessions']}` session(s)"
+            )
 
-    if prof and prof["zombie_skills"]:
+    if prof and prof["unmatched_skill_reads"]:
         lines.append("")
-        lines.append(f"## Zombie Skills ({len(prof['zombie_skills'])}, never loaded in scanned logs)")
-        lines.append(", ".join(f"`{z}`" for z in prof["zombie_skills"][:30]))
+        lines.append(f"## External / Unmatched Skill Reads (total: {prof['total_unmatched_reads']})")
+        shown = list(prof["unmatched_skill_reads"].items())[:20]
+        extra = len(prof["unmatched_skill_reads"]) - len(shown)
+        body = ", ".join(f"`{_md_escape(k)}` ({v})" for k, v in shown)
+        if extra > 0:
+            body += f" ... (+{extra} more distinct names)"
+        lines.append(body)
+
+    if prof and prof["status"] == "valid" and prof["unobserved_skills"]:
+        lines.append("")
+        lines.append(
+            f"## Unobserved Skill Names ({len(prof['unobserved_skills'])}, 0 loads in scanned window)"
+        )
+        lines.append(", ".join(f"`{_md_escape(z)}`" for z in prof["unobserved_skills"][:40]))
 
     return "\n".join(lines) + "\n"
 
 
-def cmd_scan(args: argparse.Namespace) -> int:
-    dirs = [Path(d) for d in args.dirs]
-    scan = scan_skills(dirs, threshold=args.threshold, top_k=args.top_k)
-    skills = scan["skills"]
-    by_name = {s.name: s for s in skills}
+def _classify_pair(
+    sa_name: str,
+    sa_desc: str,
+    sa_body: str,
+    sb_name: str,
+    sb_desc: str,
+    sb_body: str,
+    provider: str,
+    review_mode: str,
+    model: str | None,
+    base_url: str | None,
+) -> dict[str, Any]:
+    if provider == "heuristic":
+        return classify_pair_heuristic(sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body).to_dict()
+    if review_mode == "debate":
+        return classify_pair_debate(
+            sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body,
+            provider=provider, model=model, base_url=base_url,
+        ).to_dict()
+    return classify_pair_llm(
+        sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body,
+        provider=provider, model=model, base_url=base_url,
+    ).to_dict()
 
-    prof = None
-    if args.logs:
-        prof = profile_logs([Path(p) for p in args.logs], skills).to_dict()
+
+def _validate_out_path(out_arg: str, protected_paths: list[Path]) -> Path | None:
+    out_p = Path(out_arg)
+    out_key = _canon_path(out_p)
+    for pp in protected_paths:
+        if pp.exists() and _canon_path(pp) == out_key:
+            print(f"Error: --out path ({out_p}) collides with input path ({pp}). Refusing to overwrite.", file=sys.stderr)
+            return None
+    return out_p
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    # Validate CLI parameters (M04)
+    if not math.isfinite(args.threshold) or args.threshold < 0.0 or args.threshold > 1.0:
+        print(f"Error: --threshold must be finite in [0, 1], got {args.threshold}", file=sys.stderr)
+        return 2
+    if args.top_k < 0 or args.max_pairs < 0:
+        print("Error: --top-k and --max-pairs must be >= 0", file=sys.stderr)
+        return 2
+    if args.provider == "heuristic" and args.review_mode == "debate":
+        print("Error: --review-mode debate requires --provider ollama or openai", file=sys.stderr)
+        return 2
+
+    dirs = [Path(d) for d in args.dirs]
+    missing_dirs = [str(d) for d in dirs if not d.exists()]
+    if missing_dirs:
+        print(f"Error: scan path(s) do not exist: {', '.join(missing_dirs)}", file=sys.stderr)
+        return 2
+
+    log_paths = [Path(p) for p in args.logs] if args.logs else []
+    if log_paths:
+        _, missing_logs = _collect_jsonl_files(log_paths)
+        if missing_logs:
+            print(f"Error: --logs path(s) do not exist or are unsupported: {', '.join(missing_logs)}", file=sys.stderr)
+            return 2
+
+    exclude_dirs = set() if args.include_backups else None
+    include_dirs = set(args.include_dir or [])
+    scan = scan_skills(
+        dirs,
+        threshold=args.threshold,
+        top_k=args.top_k,
+        exclude_dirs=exclude_dirs,
+        include_dirs=include_dirs,
+        max_resident_tokens=args.max_resident_tokens,
+        max_body_tokens=args.max_body_tokens,
+        min_body_tokens=args.min_body_tokens,
+    )
+    skills = scan["skills"]
+    # Key strictly by canonical path (F02) — never by name!
+    by_path = {_canon_path(Path(s.path)): s for s in skills}
+
+    protected: list[Path] = list(dirs) + [Path(s.path) for s in skills] + list(log_paths)
+    if args.out:
+        out_p = _validate_out_path(args.out, protected)
+        if out_p is None:
+            return 2
+    else:
+        out_p = None
+
+    prof = profile_logs(log_paths, skills).to_dict() if log_paths else None
 
     verdicts: list[dict[str, Any]] = []
-    if args.provider != "none" and scan["collisions"]:
+    if args.provider != "none" and args.max_pairs > 0 and scan["collisions"]:
         for pair in scan["collisions"][: args.max_pairs]:
-            sa, sb = by_name.get(pair.skill_a), by_name.get(pair.skill_b)
+            sa = by_path.get(_canon_path(Path(pair.path_a)))
+            sb = by_path.get(_canon_path(Path(pair.path_b)))
             if not sa or not sb:
                 continue
-            if args.provider == "heuristic":
-                v = classify_pair_heuristic(sa.name, sa.description, sa.body, sb.name, sb.description, sb.body)
-            else:
-                v = classify_pair_llm(
-                    sa.name, sa.description, sa.body,
-                    sb.name, sb.description, sb.body,
-                    provider=args.provider,
-                    model=args.model,
-                    base_url=args.base_url,
-                )
-            verdicts.append(v.to_dict())
+            v = _classify_pair(
+                sa.name, sa.description, sa.body,
+                sb.name, sb.description, sb.body,
+                provider=args.provider,
+                review_mode=args.review_mode,
+                model=args.model,
+                base_url=args.base_url,
+            )
+            v["skill_a_id"] = sa.skill_id
+            v["skill_b_id"] = sb.skill_id
+            v["path_a"] = sa.path
+            v["path_b"] = sb.path
+            v["hash_a"] = sa.content_hash
+            v["hash_b"] = sb.content_hash
+            verdicts.append(v)
 
     report = {
         "skill_count": scan["skill_count"],
+        "unique_skill_names": scan["unique_skill_names"],
+        "skipped_excluded_dirs": scan["skipped_excluded_dirs"],
+        "excluded_records": scan["excluded_records"],
+        "tokenizer": scan["tokenizer"],
+        "thresholds": scan["thresholds"],
         "total_resident_tokens": scan["total_resident_tokens"],
         "total_body_tokens": scan["total_body_tokens"],
+        "by_root": scan["by_root"],
         "duplicate_names": scan["duplicate_names"],
-        "skills": [s.to_dict() for s in skills],
+        "duplicate_groups": scan["duplicate_groups"],
+        "collision_stats": scan["collision_stats"],
+        "skills": [s.to_dict(include_body=args.include_body) for s in skills],
         "collisions": [c.to_dict() for c in scan["collisions"]],
         "profile": prof,
         "verdicts": verdicts,
     }
 
-    output = json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json" else _render_markdown(report)
-    if args.out:
-        out_p = Path(args.out)
+    output = (
+        json.dumps(report, indent=2, ensure_ascii=False)
+        if args.format == "json"
+        else _render_markdown(report, ascii_mode=args.ascii)
+    )
+    if out_p is not None:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(output, encoding="utf-8")
         print(f"Report written to {out_p}")
@@ -138,37 +351,83 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_eval(args: argparse.Namespace) -> int:
-    bench_path = Path(args.benchmark)
-    rows = [json.loads(line) for line in bench_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+def _per_class_metrics(confusion: Counter[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+    labels = ("conflict", "redundant", "complementary")
+    out: dict[str, dict[str, Any]] = {}
+    for lbl in labels:
+        tp = confusion[(lbl, lbl)]
+        fp = sum(confusion[(g, lbl)] for g in labels if g != lbl)
+        fn = sum(confusion[(lbl, p)] for p in labels if p != lbl)
+        prec = tp / (tp + fp) if (tp + fp) > 0 else None
+        rec = tp / (tp + fn) if (tp + fn) > 0 else None
+        f1 = (2 * prec * rec / (prec + rec)) if (prec is not None and rec is not None and (prec + rec) > 0) else None
+        out[lbl] = {
+            "tp": tp, "fp": fp, "fn": fn,
+            "precision": round(prec, 4) if prec is not None else None,
+            "recall": round(rec, 4) if rec is not None else None,
+            "f1": round(f1, 4) if f1 is not None else None,
+        }
+    return out
 
-    correct = 0
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    if args.provider == "heuristic" and args.review_mode == "debate":
+        print("Error: --review-mode debate requires --provider ollama or openai", file=sys.stderr)
+        return 2
+
+    bench_path = Path(args.benchmark)
+    if not bench_path.exists():
+        print(f"Error: benchmark file not found: {bench_path}", file=sys.stderr)
+        return 2
+
+    if args.out:
+        out_p = _validate_out_path(args.out, [bench_path])
+        if out_p is None:
+            return 2
+    else:
+        out_p = None
+
+    rows = [json.loads(line) for line in bench_path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+
+    correct_sys = 0
+    correct_model = 0
+    valid_model_count = 0
+    fallback_count = 0
     fp_conflict = 0
     non_conflict = 0
     tp_conflict = 0
     actual_conflict = 0
+    dangerous_actions = 0
     confusion: Counter[tuple[str, str]] = Counter()
     results = []
+    actual_methods: Counter[str] = Counter()
 
     for r in rows:
-        if args.provider == "heuristic":
-            v = classify_pair_heuristic(
-                r["skill_a"]["name"], r["skill_a"]["description"], r["skill_a"]["body"],
-                r["skill_b"]["name"], r["skill_b"]["description"], r["skill_b"]["body"],
-            )
-        else:
-            v = classify_pair_llm(
-                r["skill_a"]["name"], r["skill_a"]["description"], r["skill_a"]["body"],
-                r["skill_b"]["name"], r["skill_b"]["description"], r["skill_b"]["body"],
-                provider=args.provider,
-                model=args.model,
-                base_url=args.base_url,
-            )
+        v = _classify_pair(
+            r["skill_a"]["name"], r["skill_a"]["description"], r["skill_a"]["body"],
+            r["skill_b"]["name"], r["skill_b"]["description"], r["skill_b"]["body"],
+            provider=args.provider,
+            review_mode=args.review_mode,
+            model=args.model,
+            base_url=args.base_url,
+        )
         gold = r["label"]
-        pred = v.label
+        pred = v["label"]
+        is_fb = bool(v.get("is_fallback"))
+        actual_methods[str(v.get("method", "unknown"))] += 1
+        if v.get("action") == "remove_or_merge":
+            dangerous_actions += 1
+        if is_fb:
+            fallback_count += 1
+        else:
+            if args.provider != "heuristic":
+                valid_model_count += 1
+                if pred == gold:
+                    correct_model += 1
+
         confusion[(gold, pred)] += 1
         if pred == gold:
-            correct += 1
+            correct_sys += 1
         if gold == "conflict":
             actual_conflict += 1
             if pred == "conflict":
@@ -177,35 +436,65 @@ def cmd_eval(args: argparse.Namespace) -> int:
             non_conflict += 1
             if pred == "conflict":
                 fp_conflict += 1
+
         mark = "OK" if pred == gold else "XX"
-        print(f"[{mark}] {r['id']:8s} | gold={gold:13s} | pred={pred:13s} | {v.reason[:60]}")
-        results.append({"id": r["id"], "gold": gold, "pred": pred, "reason": v.reason})
+        fb_tag = f" [FALLBACK:{v.get('failed_stage')}]" if is_fb else ""
+        print(f"[{mark}] {r['id']:8s} | gold={gold:13s} | pred={pred:13s} | act={v.get('action'):16s} | {v['reason'][:55]}{fb_tag}")
+        results.append(
+            {
+                "id": r["id"],
+                "gold": gold,
+                "pred": pred,
+                "action": v.get("action"),
+                "needs_review": v.get("needs_review", False),
+                "is_fallback": is_fb,
+                "failed_stage": v.get("failed_stage", ""),
+                "method": v.get("method", ""),
+                "reason": v["reason"],
+            }
+        )
 
     n = len(rows)
-    acc = correct / max(1, n)
-    fpr = fp_conflict / max(1, non_conflict)
-    rec = tp_conflict / max(1, actual_conflict)
-    prec = tp_conflict / max(1, tp_conflict + fp_conflict)
+    sys_acc = correct_sys / n if n > 0 else None
+    model_acc = (correct_model / valid_model_count) if (args.provider != "heuristic" and valid_model_count > 0) else None
+    fpr = fp_conflict / non_conflict if non_conflict > 0 else None
+    rec = tp_conflict / actual_conflict if actual_conflict > 0 else None
+    prec = tp_conflict / (tp_conflict + fp_conflict) if (tp_conflict + fp_conflict) > 0 else None
+    per_class = _per_class_metrics(confusion)
 
+    def _fmt_pct(val: float | None) -> str:
+        return f"{val:.1%}" if val is not None else "N/A"
+
+    effective_model = args.model or (
+        "heuristic" if args.provider == "heuristic" else ("qwen3:4b" if args.provider == "ollama" else "gpt-4o-mini")
+    )
     print(
-        f"\nBenchmark ({args.provider}, model={args.model or 'heuristic'}, n={n}): "
-        f"acc={acc:.1%} | conflict_precision={prec:.1%} | "
-        f"conflict_recall={rec:.1%} | conflict_FPR={fpr:.1%}"
+        f"\nBenchmark (requested={args.provider}/{args.review_mode}, model={effective_model}, "
+        f"n={n}, valid_model={valid_model_count}, fallbacks={fallback_count}, dangerous_actions={dangerous_actions}): "
+        f"system_acc={_fmt_pct(sys_acc)} | model_only_acc={_fmt_pct(model_acc)} | "
+        f"conflict_precision={_fmt_pct(prec)} | conflict_recall={_fmt_pct(rec)} | conflict_FPR={_fmt_pct(fpr)}"
     )
 
-    if args.out:
-        out_p = Path(args.out)
+    if out_p is not None:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(
             json.dumps(
                 {
-                    "provider": args.provider,
-                    "model": args.model or "heuristic",
+                    "requested_provider": args.provider,
+                    "requested_review_mode": args.review_mode,
+                    "requested_model": effective_model,
+                    "actual_methods": dict(actual_methods),
                     "n": n,
-                    "accuracy": round(acc, 4),
-                    "conflict_precision": round(prec, 4),
-                    "conflict_recall": round(rec, 4),
-                    "conflict_fpr": round(fpr, 4),
+                    "valid_model_count": valid_model_count,
+                    "fallback_count": fallback_count,
+                    "dangerous_actions": dangerous_actions,
+                    "system_accuracy": round(sys_acc, 4) if sys_acc is not None else None,
+                    "model_only_accuracy": round(model_acc, 4) if model_acc is not None else None,
+                    "conflict_precision": round(prec, 4) if prec is not None else None,
+                    "conflict_recall": round(rec, 4) if rec is not None else None,
+                    "conflict_fpr": round(fpr, 4) if fpr is not None else None,
+                    "per_class": per_class,
+                    "confusion_matrix": {f"{g}->{p}": c for (g, p), c in sorted(confusion.items())},
                     "results": results,
                 },
                 indent=2,
@@ -213,29 +502,46 @@ def cmd_eval(args: argparse.Namespace) -> int:
             ),
             encoding="utf-8",
         )
+
+    # E01: explicit LLM eval must exit non-zero when ZERO valid model outputs succeeded
+    if args.provider != "heuristic" and valid_model_count == 0:
+        print("Error: 0 valid model outputs succeeded (all fell back).", file=sys.stderr)
+        return 1
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="skill-audit", description="Audit Agent SKILL.md packs for bloat, collisions, zombies, and conflicts.")
+    parser = argparse.ArgumentParser(
+        prog="skill-audit",
+        description="Audit Agent SKILL.md packs for bloat, collisions, unobserved skills, and conflicts.",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_scan = sub.add_parser("scan", help="Scan SKILL.md directories and optional transcript logs")
     p_scan.add_argument("dirs", nargs="+", help="One or more directories containing SKILL.md files")
     p_scan.add_argument("--logs", nargs="*", help="Optional JSONL transcript files or directories")
-    p_scan.add_argument("--threshold", type=float, default=0.20, help="Minimum collision score")
-    p_scan.add_argument("--top-k", type=int, default=12, help="Max collision pairs to show")
+    p_scan.add_argument("--include-backups", action="store_true", help="Do not skip backup/cache/marketplace dirs")
+    p_scan.add_argument("--include-dir", action="append", help="Explicitly allow a dir name normally excluded")
+    p_scan.add_argument("--threshold", type=float, default=0.20, help="Minimum text-overlap score in [0, 1]")
+    p_scan.add_argument("--top-k", type=int, default=12, help="Max candidate pairs to keep")
     p_scan.add_argument("--max-pairs", type=int, default=6, help="Max pairs to pass to conflict classifier")
+    p_scan.add_argument("--max-resident-tokens", type=int, default=120, help="Resident entry warning threshold (strict >)")
+    p_scan.add_argument("--max-body-tokens", type=int, default=2500, help="Body size warning threshold (strict >)")
+    p_scan.add_argument("--min-body-tokens", type=int, default=40, help="Short body warning threshold (strict <)")
     p_scan.add_argument("--provider", choices=["none", "heuristic", "ollama", "openai"], default="none")
+    p_scan.add_argument("--review-mode", choices=["single", "debate"], default="single")
     p_scan.add_argument("--model", default=None)
     p_scan.add_argument("--base-url", default=None)
     p_scan.add_argument("--format", choices=["md", "json"], default="md")
+    p_scan.add_argument("--include-body", action="store_true", help="Include full SKILL.md body in JSON output")
+    p_scan.add_argument("--ascii", action=argparse.BooleanOptionalAction, default=True)
     p_scan.add_argument("--out", default=None)
     p_scan.set_defaults(func=cmd_scan)
 
     p_eval = sub.add_parser("eval", help="Evaluate conflict detector on a labeled JSONL benchmark")
     p_eval.add_argument("--benchmark", default="benchmarks/skill_pairs.jsonl")
     p_eval.add_argument("--provider", choices=["heuristic", "ollama", "openai"], default="heuristic")
+    p_eval.add_argument("--review-mode", choices=["single", "debate"], default="single")
     p_eval.add_argument("--model", default=None)
     p_eval.add_argument("--base-url", default=None)
     p_eval.add_argument("--out", default=None)
