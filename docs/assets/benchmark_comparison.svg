@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 410" width="860" height="410" role="img" aria-label="skill-audit Conflict Detector Comparison">
+<defs><style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { fill: #e6edf3; font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .sub { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .axis { fill: #8b949e; font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .lbl { fill: #c9d1d9; font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .val { fill: #e6edf3; font: 600 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .na { fill: #8b949e; font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style></defs>
+<rect class="bg" x="0.5" y="0.5" width="859" height="409" rx="12"/>
+<text class="title" x="28" y="34">skill-audit Conflict Detector Comparison</text>
+<text class="sub" x="28" y="54">n=12 pairs  |  Heuristic: 0.00s/pair (0 calls) · Qwen3:4B Single: 8.49s/pair (12 calls) · Qwen3:4B Debate: 25.39s/pair (36 calls)</text>
+<rect x="28" y="65" width="12" height="12" rx="3" fill="#58a6ff"/>
+<text class="lbl" x="46" y="75">Heuristic</text>
+<rect x="144.2" y="65" width="12" height="12" rx="3" fill="#3fb950"/>
+<text class="lbl" x="162.2" y="75">Qwen3:4B Single</text>
+<rect x="307.2" y="65" width="12" height="12" rx="3" fill="#d29922"/>
+<text class="lbl" x="325.2" y="75">Qwen3:4B Debate</text>
+<line class="grid" x1="64" y1="286.0" x2="832" y2="286.0"/>
+<text class="axis" x="54" y="290.0" text-anchor="end">0%</text>
+<line class="grid" x1="64" y1="236.0" x2="832" y2="236.0"/>
+<text class="axis" x="54" y="240.0" text-anchor="end">25%</text>
+<line class="grid" x1="64" y1="186.0" x2="832" y2="186.0"/>
+<text class="axis" x="54" y="190.0" text-anchor="end">50%</text>
+<line class="grid" x1="64" y1="136.0" x2="832" y2="136.0"/>
+<text class="axis" x="54" y="140.0" text-anchor="end">75%</text>
+<line class="grid" x1="64" y1="86.0" x2="832" y2="86.0"/>
+<text class="axis" x="54" y="90.0" text-anchor="end">100%</text>
+<rect x="90.9" y="119.3" width="40.7" height="166.7" rx="4" fill="#58a6ff"/>
+<text class="val" x="111.3" y="113.3" text-anchor="middle">83%</text>
+<rect x="139.6" y="86.0" width="40.7" height="200.0" rx="4" fill="#3fb950"/>
+<text class="val" x="160.0" y="80.0" text-anchor="middle">100%</text>
+<rect x="188.4" y="102.7" width="40.7" height="183.3" rx="4" fill="#d29922"/>
+<text class="val" x="208.7" y="96.7" text-anchor="middle">92%</text>
+<text class="lbl" x="160.0" y="310.0" text-anchor="middle">System Acc</text>
+<rect x="282.9" y="282.0" width="40.7" height="4" rx="2" fill="#30363d"/>
+<text class="na" x="303.3" y="277.0" text-anchor="middle">N/A</text>
+<rect x="331.6" y="86.0" width="40.7" height="200.0" rx="4" fill="#3fb950"/>
+<text class="val" x="352.0" y="80.0" text-anchor="middle">100%</text>
+<rect x="380.4" y="102.7" width="40.7" height="183.3" rx="4" fill="#d29922"/>
+<text class="val" x="400.7" y="96.7" text-anchor="middle">92%</text>
+<text class="lbl" x="352.0" y="310.0" text-anchor="middle">Model-Only Acc</text>
+<rect x="474.9" y="86.0" width="40.7" height="200.0" rx="4" fill="#58a6ff"/>
+<text class="val" x="495.3" y="80.0" text-anchor="middle">100%</text>
+<rect x="523.6" y="86.0" width="40.7" height="200.0" rx="4" fill="#3fb950"/>
+<text class="val" x="544.0" y="80.0" text-anchor="middle">100%</text>
+<rect x="572.4" y="111.0" width="40.7" height="175.0" rx="4" fill="#d29922"/>
+<text class="val" x="592.7" y="105.0" text-anchor="middle">88%</text>
+<text class="lbl" x="544.0" y="310.0" text-anchor="middle">Conflict Recall</text>
+<rect x="666.9" y="283.0" width="40.7" height="3.0" rx="4" fill="#58a6ff"/>
+<text class="val" x="687.3" y="277.0" text-anchor="middle">0%</text>
+<rect x="715.6" y="283.0" width="40.7" height="3.0" rx="4" fill="#3fb950"/>
+<text class="val" x="736.0" y="277.0" text-anchor="middle">0%</text>
+<rect x="764.4" y="283.0" width="40.7" height="3.0" rx="4" fill="#d29922"/>
+<text class="val" x="784.7" y="277.0" text-anchor="middle">0%</text>
+<text class="lbl" x="736.0" y="310.0" text-anchor="middle">Conflict FPR (↓)</text>
+<line class="grid" x1="28" y1="340" x2="832" y2="340"/>
+<text class="axis" x="28" y="362">Heuristic: fallbacks=0, dangerous_actions=0, wrong_redundant=2, runtime=0.0s total</text>
+<text class="axis" x="28" y="379">Qwen3:4B Single: fallbacks=0, dangerous_actions=0, wrong_redundant=0, runtime=101.9s total</text>
+<text class="axis" x="28" y="396">Qwen3:4B Debate: fallbacks=0, dangerous_actions=0, wrong_redundant=0, runtime=304.6s total</text>
+</svg>

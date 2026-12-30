@@ -8,21 +8,43 @@ import json
 import math
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .conflicts import classify_pair_debate, classify_pair_heuristic, classify_pair_llm
 from .profiler import _collect_jsonl_files, profile_logs
+from .safety import validate_out_path
 from .scanner import scan_skills
 
 
 def _md_escape(val: Any) -> str:
-    """Escape untrusted text for safe Markdown table cells (M02)."""
+    """Escape untrusted text for safe Markdown prose and table cells (P1-01).
+
+    Escapes backslashes FIRST so pre-escaped sequences like `\\[click\\](url)`
+    cannot unescape into live links when rendered by CommonMark + tables.
+    """
+    text = str(val or "").replace("\r", " ").replace("\n", " ")
+    text = text.replace("\\", "\\\\")
+    text = html.escape(text, quote=False)
+    for ch in ("|", "`", "[", "]", "(", ")", "!", "*", "_"):
+        text = text.replace(ch, f"\\{ch}")
+    return text
+
+
+def _md_code(val: Any) -> str:
+    """Render untrusted text safely inside a Markdown table cell without breaking columns.
+
+    Uses HTML entities for Markdown punctuation so CommonMark never parses links,
+    emphasis, images, or escapes between inline `<code>` and `</code>` tags.
+    """
     text = str(val or "").replace("\r", " ").replace("\n", " ")
     text = html.escape(text, quote=False)
-    text = text.replace("|", "\\|").replace("`", "\\`")
-    return text
+    for ch in ("\\", "|", "`", "[", "]", "(", ")", "!", "*", "_"):
+        text = text.replace(ch, f"&#{ord(ch)};")
+    return f"<code>{text}</code>"
 
 
 def _canon_path(p: Path) -> str:
@@ -74,17 +96,28 @@ def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
     if prof is None:
         lines.append("- **Log analysis status**: `not_analyzed` (`--logs` not provided)")
     elif prof["status"] == "insufficient_data":
+        warn = f" — {_md_escape(prof['coverage_warning'])}" if prof.get("coverage_warning") else ""
         lines.append(
             f"- **Log analysis status**: `insufficient_data` "
             f"(files=`{prof['input_files']}`, valid_lines=`{prof['valid_lines']}`, "
-            f"parse_errors=`{prof['parse_errors']}`, recognized_events=`{prof['recognized_events']}`)"
+            f"parse_errors=`{prof['parse_errors']}`, recognized_events=`{prof['recognized_events']}`, "
+            f"valid_empty_sessions=`{prof.get('valid_empty_sessions', 0)}`, "
+            f"failed_attempts=`{prof['failed_attempts']}`, unconfirmed=`{prof['unknown_outcome_attempts']}`, "
+            f"orphan_results=`{prof.get('orphan_results', 0)}`, status_conflicts=`{len(prof.get('status_conflicts') or [])}`){warn}"
         )
     else:
+        empty_note = (
+            f", valid_empty_sessions=`{prof['valid_empty_sessions']}`"
+            if prof.get("valid_empty_sessions", 0)
+            else ""
+        )
         lines.append(
             f"- **Log analysis status**: `valid` "
-            f"(sessions_with_events=`{prof['sessions_scanned']}`, skill_reads=`{prof['total_skill_reads']}`, "
+            f"(sessions_with_events=`{prof['sessions_scanned']}`{empty_note}, skill_reads=`{prof['total_skill_reads']}`, "
             f"deduped_events=`{prof['deduped_events']}`, skipped_shadow_logs=`{prof['skipped_shadow_logs']}`, "
-            f"failed_attempts=`{prof['failed_attempts']}`, ambiguous_reads=`{prof['ambiguous_reads']}`)"
+            f"failed_attempts=`{prof['failed_attempts']}`, unconfirmed=`{prof['unknown_outcome_attempts']}`, "
+            f"orphan_results=`{prof.get('orphan_results', 0)}`, status_conflicts=`{len(prof.get('status_conflicts') or [])}`, "
+            f"ambiguous_reads=`{prof['ambiguous_reads']}`)"
         )
         lines.append(
             f"- **Unobserved skill files**: `{len(prof['unobserved_skill_paths'])}` / `{report['skill_count']}` "
@@ -94,6 +127,8 @@ def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
         lines.append(f"- **Same-range duplicate reads**: `{len(prof['duplicate_reads'])}`")
         if prof.get("total_unmatched_reads", 0):
             lines.append(f"- **External/unmatched skill reads**: `{prof['total_unmatched_reads']}`")
+        if prof.get("unconfirmed_events"):
+            lines.append(f"- **Unconfirmed/pending events**: `{len(prof['unconfirmed_events'])}` (excluded from successful loads)")
 
     if len(report.get("by_root", {})) > 1:
         lines.append("")
@@ -146,15 +181,24 @@ def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
     if report.get("verdicts"):
         lines.append("")
         lines.append("## Semantic Conflict / Redundancy Verdicts")
-        lines.append("| Pair | Verdict | Action | Conf | Method | Reason |")
-        lines.append("| :--- | :--- | :--- | ---: | :--- | :--- |")
+        lines.append("| Pair | Verdict | Action | Conf | Method | Evidence | Reason |")
+        lines.append("| :--- | :--- | :--- | ---: | :--- | :--- | :--- |")
         for v in report["verdicts"]:
             fb = " (fallback)" if v.get("is_fallback") else ""
+            slocs = v.get("source_locations") or {}
+            loc_bits = []
+            if slocs.get("a"):
+                loc_bits.append("A:" + ",".join(f"L{ln}" for ln in slocs["a"]))
+            if slocs.get("b"):
+                loc_bits.append("B:" + ",".join(f"L{ln}" for ln in slocs["b"]))
+            ev_cell = _md_escape(v.get("evidence_status", "not_provided"))
+            if loc_bits:
+                ev_cell += " (" + _md_escape(" ".join(loc_bits)) + ")"
             lines.append(
-                f"| `{_md_escape(v['skill_a'])}` {sep} `{_md_escape(v['skill_b'])}` | "
+                f"| {_md_code(v['skill_a'])} {sep} {_md_code(v['skill_b'])} | "
                 f"**`{v['label']}`** | `{v.get('action', 'keep_observe')}` | "
-                f"{v['confidence']:.2f} | `{_md_escape(v.get('method', 'heuristic'))}`{fb} | "
-                f"{_md_escape(v['reason'])} |"
+                f"{v['confidence']:.2f} | {_md_code(v.get('method', 'heuristic'))}{fb} | "
+                f"{ev_cell} | {_md_escape(v['reason'])} |"
             )
 
         debates = [v for v in report["verdicts"] if v.get("prosecutor_point") or v.get("defender_point")]
@@ -220,28 +264,39 @@ def _classify_pair(
     review_mode: str,
     model: str | None,
     base_url: str | None,
+    *,
+    desc_line_a: int = 1,
+    body_line_a: int = 1,
+    desc_line_b: int = 1,
+    body_line_b: int = 1,
 ) -> dict[str, Any]:
     if provider == "heuristic":
-        return classify_pair_heuristic(sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body).to_dict()
+        return classify_pair_heuristic(
+            sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body,
+            desc_line_a=desc_line_a, body_line_a=body_line_a,
+            desc_line_b=desc_line_b, body_line_b=body_line_b,
+        ).to_dict()
     if review_mode == "debate":
         return classify_pair_debate(
             sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body,
             provider=provider, model=model, base_url=base_url,
+            desc_line_a=desc_line_a, body_line_a=body_line_a,
+            desc_line_b=desc_line_b, body_line_b=body_line_b,
         ).to_dict()
     return classify_pair_llm(
         sa_name, sa_desc, sa_body, sb_name, sb_desc, sb_body,
         provider=provider, model=model, base_url=base_url,
+        desc_line_a=desc_line_a, body_line_a=body_line_a,
+        desc_line_b=desc_line_b, body_line_b=body_line_b,
     ).to_dict()
 
 
 def _validate_out_path(out_arg: str, protected_paths: list[Path]) -> Path | None:
-    out_p = Path(out_arg)
-    out_key = _canon_path(out_p)
-    for pp in protected_paths:
-        if pp.exists() and _canon_path(pp) == out_key:
-            print(f"Error: --out path ({out_p}) collides with input path ({pp}). Refusing to overwrite.", file=sys.stderr)
-            return None
-    return out_p
+    safe_out, err = validate_out_path(out_arg, protected_paths)
+    if safe_out is None:
+        print(f"Error: {err}", file=sys.stderr)
+        return None
+    return safe_out
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -263,8 +318,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 2
 
     log_paths = [Path(p) for p in args.logs] if args.logs else []
+    log_files: list[Path] = []
     if log_paths:
-        _, missing_logs = _collect_jsonl_files(log_paths)
+        log_files, missing_logs = _collect_jsonl_files(log_paths)
         if missing_logs:
             print(f"Error: --logs path(s) do not exist or are unsupported: {', '.join(missing_logs)}", file=sys.stderr)
             return 2
@@ -280,12 +336,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
         max_resident_tokens=args.max_resident_tokens,
         max_body_tokens=args.max_body_tokens,
         min_body_tokens=args.min_body_tokens,
+        tokenizer=args.tokenizer,
     )
     skills = scan["skills"]
     # Key strictly by canonical path (F02) — never by name!
     by_path = {_canon_path(Path(s.path)): s for s in skills}
 
-    protected: list[Path] = list(dirs) + [Path(s.path) for s in skills] + list(log_paths)
+    protected: list[Path] = list(dirs) + [Path(s.path) for s in skills] + list(log_paths) + list(log_files)
     if args.out:
         out_p = _validate_out_path(args.out, protected)
         if out_p is None:
@@ -309,6 +366,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 review_mode=args.review_mode,
                 model=args.model,
                 base_url=args.base_url,
+                desc_line_a=sa.desc_start_line,
+                body_line_a=sa.body_start_line,
+                desc_line_b=sb.desc_start_line,
+                body_line_b=sb.body_start_line,
             )
             v["skill_a_id"] = sa.skill_id
             v["skill_b_id"] = sb.skill_id
@@ -337,14 +398,21 @@ def cmd_scan(args: argparse.Namespace) -> int:
         "verdicts": verdicts,
     }
 
-    output = (
-        json.dumps(report, indent=2, ensure_ascii=False)
-        if args.format == "json"
-        else _render_markdown(report, ascii_mode=args.ascii)
-    )
+    if args.format == "json":
+        output = json.dumps(report, indent=2, ensure_ascii=False)
+    elif args.format == "html":
+        from .visualizer import render_html_report
+
+        output = render_html_report(report)
+    else:
+        output = _render_markdown(report, ascii_mode=args.ascii)
     if out_p is not None:
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(output, encoding="utf-8")
+        try:
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(output, encoding="utf-8")
+        except OSError as exc:
+            print(f"Error: failed to write report to {out_p}: {exc}", file=sys.stderr)
+            return 2
         print(f"Report written to {out_p}")
     else:
         print(output)
@@ -392,17 +460,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
     correct_sys = 0
     correct_model = 0
     valid_model_count = 0
+    evidence_pass_count = 0
+    evidence_ungrounded_count = 0
+    evidence_not_provided_count = 0
+    conflict_supported_count = 0
     fallback_count = 0
+    total_llm_calls = 0
     fp_conflict = 0
     non_conflict = 0
     tp_conflict = 0
     actual_conflict = 0
     dangerous_actions = 0
+    wrong_redundant_count = 0
     confusion: Counter[tuple[str, str]] = Counter()
     results = []
     actual_methods: Counter[str] = Counter()
+    t_eval_start = time.perf_counter()
 
     for r in rows:
+        t0 = time.perf_counter()
         v = _classify_pair(
             r["skill_a"]["name"], r["skill_a"]["description"], r["skill_a"]["body"],
             r["skill_b"]["name"], r["skill_b"]["description"], r["skill_b"]["body"],
@@ -411,15 +487,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
             model=args.model,
             base_url=args.base_url,
         )
+        pair_s = round(time.perf_counter() - t0, 3)
         gold = r["label"]
         pred = v["label"]
         is_fb = bool(v.get("is_fallback"))
+        ev_ok = bool(v.get("evidence_ok", False))
+        ev_status = str(v.get("evidence_status", "not_provided"))
+        if v.get("conflict_supported"):
+            conflict_supported_count += 1
+        pair_calls = int(v.get("llm_calls", 0))
+        total_llm_calls += pair_calls
         actual_methods[str(v.get("method", "unknown"))] += 1
         if v.get("action") == "remove_or_merge":
             dangerous_actions += 1
+        if pred == "redundant" and gold != "redundant":
+            wrong_redundant_count += 1
         if is_fb:
             fallback_count += 1
         else:
+            if ev_status == "grounded" and ev_ok:
+                evidence_pass_count += 1
+            elif ev_status == "ungrounded":
+                evidence_ungrounded_count += 1
+            else:
+                evidence_not_provided_count += 1
             if args.provider != "heuristic":
                 valid_model_count += 1
                 if pred == gold:
@@ -439,7 +530,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
         mark = "OK" if pred == gold else "XX"
         fb_tag = f" [FALLBACK:{v.get('failed_stage')}]" if is_fb else ""
-        print(f"[{mark}] {r['id']:8s} | gold={gold:13s} | pred={pred:13s} | act={v.get('action'):16s} | {v['reason'][:55]}{fb_tag}")
+        print(f"[{mark}] {r['id']:8s} | gold={gold:13s} | pred={pred:13s} | act={v.get('action'):16s} | ev={ev_status:12s} | {pair_s:5.2f}s | {v['reason'][:50]}{fb_tag}")
         results.append(
             {
                 "id": r["id"],
@@ -447,16 +538,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "pred": pred,
                 "action": v.get("action"),
                 "needs_review": v.get("needs_review", False),
+                "evidence_ok": ev_ok,
+                "evidence_status": ev_status,
+                "conflict_supported": bool(v.get("conflict_supported", False)),
+                "llm_calls": pair_calls,
                 "is_fallback": is_fb,
                 "failed_stage": v.get("failed_stage", ""),
+                "reason_code": v.get("reason_code", ""),
                 "method": v.get("method", ""),
+                "latency_s": pair_s,
                 "reason": v["reason"],
             }
         )
 
+    elapsed_s = round(time.perf_counter() - t_eval_start, 3)
     n = len(rows)
+    avg_latency_s = round(elapsed_s / n, 3) if n > 0 else 0.0
     sys_acc = correct_sys / n if n > 0 else None
     model_acc = (correct_model / valid_model_count) if (args.provider != "heuristic" and valid_model_count > 0) else None
+    evidence_applicable_count = evidence_pass_count + evidence_ungrounded_count
+    quote_match_rate = (
+        (evidence_pass_count / evidence_applicable_count) if evidence_applicable_count > 0 else None
+    )
+    # Keep `evidence_pass_rate` strictly aligned with quote-match denominator (no silent 100% on empty quotes)
+    evidence_pass_rate = quote_match_rate
     fpr = fp_conflict / non_conflict if non_conflict > 0 else None
     rec = tp_conflict / actual_conflict if actual_conflict > 0 else None
     prec = tp_conflict / (tp_conflict + fp_conflict) if (tp_conflict + fp_conflict) > 0 else None
@@ -470,38 +575,58 @@ def cmd_eval(args: argparse.Namespace) -> int:
     )
     print(
         f"\nBenchmark (requested={args.provider}/{args.review_mode}, model={effective_model}, "
-        f"n={n}, valid_model={valid_model_count}, fallbacks={fallback_count}, dangerous_actions={dangerous_actions}): "
+        f"n={n}, client_calls={total_llm_calls}, elapsed={elapsed_s:.2f}s, avg={avg_latency_s:.2f}s/pair, "
+        f"valid_model={valid_model_count}, quote_matched={evidence_pass_count}/{evidence_applicable_count} "
+        f"(ungrounded={evidence_ungrounded_count}, not_provided={evidence_not_provided_count}, fallbacks={fallback_count}), "
+        f"conflict_supported={conflict_supported_count}, "
+        f"dangerous_actions={dangerous_actions}, wrong_redundant={wrong_redundant_count}): "
         f"system_acc={_fmt_pct(sys_acc)} | model_only_acc={_fmt_pct(model_acc)} | "
+        f"quote_match_rate={_fmt_pct(quote_match_rate)} | "
         f"conflict_precision={_fmt_pct(prec)} | conflict_recall={_fmt_pct(rec)} | conflict_FPR={_fmt_pct(fpr)}"
     )
 
     if out_p is not None:
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(
-            json.dumps(
-                {
-                    "requested_provider": args.provider,
-                    "requested_review_mode": args.review_mode,
-                    "requested_model": effective_model,
-                    "actual_methods": dict(actual_methods),
-                    "n": n,
-                    "valid_model_count": valid_model_count,
-                    "fallback_count": fallback_count,
-                    "dangerous_actions": dangerous_actions,
-                    "system_accuracy": round(sys_acc, 4) if sys_acc is not None else None,
-                    "model_only_accuracy": round(model_acc, 4) if model_acc is not None else None,
-                    "conflict_precision": round(prec, 4) if prec is not None else None,
-                    "conflict_recall": round(rec, 4) if rec is not None else None,
-                    "conflict_fpr": round(fpr, 4) if fpr is not None else None,
-                    "per_class": per_class,
-                    "confusion_matrix": {f"{g}->{p}": c for (g, p), c in sorted(confusion.items())},
-                    "results": results,
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        try:
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                json.dumps(
+                    {
+                        "requested_provider": args.provider,
+                        "requested_review_mode": args.review_mode,
+                        "requested_model": effective_model,
+                        "actual_methods": dict(actual_methods),
+                        "n": n,
+                        "total_llm_calls": total_llm_calls,
+                        "elapsed_s": elapsed_s,
+                        "avg_latency_s": avg_latency_s,
+                        "valid_model_count": valid_model_count,
+                        "evidence_applicable_count": evidence_applicable_count,
+                        "evidence_pass_count": evidence_pass_count,
+                        "evidence_ungrounded_count": evidence_ungrounded_count,
+                        "evidence_not_provided_count": evidence_not_provided_count,
+                        "quote_match_rate": round(quote_match_rate, 4) if quote_match_rate is not None else None,
+                        "evidence_pass_rate": round(evidence_pass_rate, 4) if evidence_pass_rate is not None else None,
+                        "conflict_supported_count": conflict_supported_count,
+                        "fallback_count": fallback_count,
+                        "dangerous_actions": dangerous_actions,
+                        "wrong_redundant_count": wrong_redundant_count,
+                        "system_accuracy": round(sys_acc, 4) if sys_acc is not None else None,
+                        "model_only_accuracy": round(model_acc, 4) if model_acc is not None else None,
+                        "conflict_precision": round(prec, 4) if prec is not None else None,
+                        "conflict_recall": round(rec, 4) if rec is not None else None,
+                        "conflict_fpr": round(fpr, 4) if fpr is not None else None,
+                        "per_class": per_class,
+                        "confusion_matrix": {f"{g}->{p}": c for (g, p), c in sorted(confusion.items())},
+                        "results": results,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"Error: failed to write evaluation report to {out_p}: {exc}", file=sys.stderr)
+            return 2
 
     # E01: explicit LLM eval must exit non-zero when ZERO valid model outputs succeeded
     if args.provider != "heuristic" and valid_model_count == 0:
@@ -513,8 +638,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="skill-audit",
-        description="Audit Agent SKILL.md packs for bloat, collisions, unobserved skills, and conflicts.",
+        description="Lightweight offline read-only inventory & static conflict-candidate auditor for Agent SKILL.md packs.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_scan = sub.add_parser("scan", help="Scan SKILL.md directories and optional transcript logs")
@@ -529,10 +655,11 @@ def main() -> int:
     p_scan.add_argument("--max-body-tokens", type=int, default=2500, help="Body size warning threshold (strict >)")
     p_scan.add_argument("--min-body-tokens", type=int, default=40, help="Short body warning threshold (strict <)")
     p_scan.add_argument("--provider", choices=["none", "heuristic", "ollama", "openai"], default="none")
-    p_scan.add_argument("--review-mode", choices=["single", "debate"], default="single")
+    p_scan.add_argument("--review-mode", choices=["single", "debate"], default="single", help="single (default); debate is frozen/experimental")
+    p_scan.add_argument("--tokenizer", choices=["heuristic", "tiktoken"], default="heuristic", help="Default local heuristic (zero network); tiktoken uses populated local cache only")
     p_scan.add_argument("--model", default=None)
     p_scan.add_argument("--base-url", default=None)
-    p_scan.add_argument("--format", choices=["md", "json"], default="md")
+    p_scan.add_argument("--format", choices=["md", "json", "html"], default="md")
     p_scan.add_argument("--include-body", action="store_true", help="Include full SKILL.md body in JSON output")
     p_scan.add_argument("--ascii", action=argparse.BooleanOptionalAction, default=True)
     p_scan.add_argument("--out", default=None)

@@ -106,40 +106,61 @@ _TIKTOKEN_CHECKED = False
 _TOKENIZER_NAME = "heuristic"
 
 
-def _get_tiktoken_encoder() -> Any:
+def _get_tiktoken_encoder(*, allow_tiktoken: bool = False) -> Any:
+    """Return cached tiktoken encoder ONLY when explicitly requested AND locally cached.
+
+    Default scanning uses pure-local `"heuristic"` without importing or calling
+    `tiktoken.get_encoding(...)`, guaranteeing 0 DNS/network/download attempts
+    even when `tiktoken` is installed with an empty cache (P1-05).
+    """
     global _TIKTOKEN_ENC, _TIKTOKEN_CHECKED, _TOKENIZER_NAME
+    if not allow_tiktoken:
+        return None
     if not _TIKTOKEN_CHECKED:
         _TIKTOKEN_CHECKED = True
         try:
+            cache_dir = os.environ.get("TIKTOKEN_CACHE_DIR") or os.environ.get("DATA_GYM_CACHE_DIR")
+            if cache_dir:
+                cpath = Path(cache_dir)
+                if not cpath.exists() or not any(cpath.iterdir()):
+                    _TIKTOKEN_ENC = None
+                    _TOKENIZER_NAME = "heuristic"
+                    return None
+            else:
+                # Without an explicit populated cache dir, avoid triggering network downloads
+                default_cache = Path.home() / ".cache" / "tiktoken"
+                if not default_cache.exists() or not any(default_cache.iterdir()):
+                    _TIKTOKEN_ENC = None
+                    _TOKENIZER_NAME = "heuristic"
+                    return None
+
             import tiktoken  # type: ignore
 
             _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
             _TOKENIZER_NAME = "tiktoken:cl100k_base"
-        except (ImportError, OSError, RuntimeError, ValueError):
-            _TIKTOKEN_ENC = None
-            _TOKENIZER_NAME = "heuristic"
         except Exception:
             _TIKTOKEN_ENC = None
             _TOKENIZER_NAME = "heuristic"
     return _TIKTOKEN_ENC
 
 
-def get_tokenizer_name() -> str:
-    _get_tiktoken_encoder()
-    return _TOKENIZER_NAME
+def get_tokenizer_name(*, allow_tiktoken: bool = False) -> str:
+    if allow_tiktoken and _get_tiktoken_encoder(allow_tiktoken=True) is not None:
+        return _TOKENIZER_NAME
+    return "heuristic"
 
 
-def estimate_tokens(text: str) -> int:
-    """Estimate LLM token count offline-safely (cached tiktoken or CJK-aware heuristic)."""
+def estimate_tokens(text: str, *, allow_tiktoken: bool = False) -> int:
+    """Estimate LLM token count offline-safely (default heuristic; optional cached tiktoken)."""
     if not text:
         return 0
-    enc = _get_tiktoken_encoder()
-    if enc is not None:
-        try:
-            # disallowed_special=() prevents crashes on literals like `<|endoftext|>`
-            return len(enc.encode(text, disallowed_special=()))
-        except Exception:
-            pass
+    if allow_tiktoken:
+        enc = _get_tiktoken_encoder(allow_tiktoken=True)
+        if enc is not None:
+            try:
+                return len(enc.encode(text, disallowed_special=()))
+            except Exception:
+                pass
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     non_cjk = len(text) - cjk
     return max(1, math.ceil(cjk / 1.5 + non_cjk / 4.0))
@@ -174,10 +195,13 @@ def _parse_yaml_strict(fm_text: str) -> tuple[dict[str, Any] | None, list[str], 
     except ImportError:
         return None, diagnostics, "no_pyyaml"
 
-    class _StrictStringLoader(yaml.SafeLoader):
-        pass
-
     # Disable YAML 1.1 implicit bool coercion (`no` -> False, `yes` -> True, etc.)
+    class _StrictStringLoader(yaml.SafeLoader):
+        yaml_implicit_resolvers = {
+            ch: list(resolvers)
+            for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        }
+
     for ch in list(_StrictStringLoader.yaml_implicit_resolvers.keys()):
         _StrictStringLoader.yaml_implicit_resolvers[ch] = [
             (tag, reg)
@@ -422,6 +446,8 @@ class SkillInfo:
     resident_tokens: int
     body_tokens: int
     total_tokens: int
+    desc_start_line: int = 1
+    body_start_line: int = 1
     discovery_status: str = "discovered"
     parse_status: str = "valid"
     frontmatter_diagnostics: list[str] = field(default_factory=list)
@@ -529,6 +555,30 @@ def discover_skill_files(
     return results, excluded_records
 
 
+def _compute_field_lines(raw: str, body: str, has_fm: bool) -> tuple[int, int]:
+    """Return 1-based physical (desc_start_line, body_start_line) in original SKILL.md (P1-04)."""
+    if raw.startswith("\ufeff"):
+        raw = raw[1:]
+    m = FRONTMATTER_RE.match(raw) if has_fm else None
+    if m is None:
+        # No frontmatter: body starts at first non-empty line
+        leading_ws = len(raw) - len(raw.lstrip(" \t\r\n"))
+        return 1, raw[:leading_ws].count("\n") + 1
+
+    fm_text = m.group(1)
+    desc_line = 2
+    for offset, line in enumerate(fm_text.splitlines()):
+        if re.match(r"^\s*description\s*:", line, re.I):
+            desc_line = 2 + offset
+            break
+
+    raw_after_fm = raw[m.end() :]
+    leading_ws = len(raw_after_fm) - len(raw_after_fm.lstrip(" \t\r\n"))
+    body_prefix = raw[: m.end() + leading_ws]
+    body_start_line = body_prefix.count("\n") + 1
+    return desc_line, body_start_line
+
+
 def load_skill(
     path: Path,
     source_root: Path | None = None,
@@ -536,16 +586,19 @@ def load_skill(
     max_resident_tokens: int = 120,
     max_body_tokens: int = 2500,
     min_body_tokens: int = 40,
+    tokenizer: str = "heuristic",
 ) -> SkillInfo:
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     meta, body, has_fm, parse_status, diags = parse_frontmatter(raw)
+    desc_start_line, body_start_line = _compute_field_lines(raw, body, has_fm)
     name = meta.get("name") or path.parent.name
     description = meta.get("description", "")
+    allow_tt = tokenizer == "tiktoken"
 
-    desc_tokens = estimate_tokens(description)
+    desc_tokens = estimate_tokens(description, allow_tiktoken=allow_tt)
     resident_line = f"- {name}: {description}"
-    resident_tokens = estimate_tokens(resident_line)
-    body_tokens = estimate_tokens(body)
+    resident_tokens = estimate_tokens(resident_line, allow_tiktoken=allow_tt)
+    body_tokens = estimate_tokens(body, allow_tiktoken=allow_tt)
     digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
 
     warnings: list[str] = []
@@ -577,6 +630,8 @@ def load_skill(
         resident_tokens=resident_tokens,
         body_tokens=body_tokens,
         total_tokens=resident_tokens + body_tokens,
+        desc_start_line=desc_start_line,
+        body_start_line=body_start_line,
         discovery_status="discovered",
         parse_status=parse_status,
         frontmatter_diagnostics=diags,
@@ -774,6 +829,7 @@ def scan_skills(
     max_body_tokens: int = 2500,
     min_body_tokens: int = 40,
     max_per_family: int = 3,
+    tokenizer: str = "heuristic",
 ) -> dict[str, Any]:
     discovered, excluded_records = discover_skill_files(
         dirs, exclude_dirs=exclude_dirs, include_dirs=include_dirs
@@ -785,6 +841,7 @@ def scan_skills(
             max_resident_tokens=max_resident_tokens,
             max_body_tokens=max_body_tokens,
             min_body_tokens=min_body_tokens,
+            tokenizer=tokenizer,
         )
         for p, root in discovered
     ]
@@ -825,7 +882,7 @@ def scan_skills(
         "unique_skill_names": len(by_name),
         "skipped_excluded_dirs": len(excluded_records),
         "excluded_records": excluded_records,
-        "tokenizer": get_tokenizer_name(),
+        "tokenizer": get_tokenizer_name(allow_tiktoken=(tokenizer == "tiktoken")),
         "thresholds": {
             "collision_threshold": threshold,
             "top_k": top_k,

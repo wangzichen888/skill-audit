@@ -183,20 +183,24 @@ class TestP0Remediation(unittest.TestCase):
                 self.assertEqual(prof["unobserved_skills"], [])
                 self.assertEqual(prof["unobserved_resident_tokens"], 0)
 
-            # Explicit valid empty session IS `valid`
+            # P1-03: Explicit empty session IS log_valid, but zero local loads => insufficient_data & NO unobserved list
             valid_empty = t / "valid_empty.jsonl"
             valid_empty.write_text('{"session_id": "s1", "skills_loaded": []}\n', encoding="utf-8")
             pr_ve = _run_cli("scan", str(t / "skills"), "--logs", str(valid_empty), "--format", "json")
             self.assertEqual(pr_ve.returncode, 0)
             prof_ve = json.loads(pr_ve.stdout)["profile"]
-            self.assertEqual(prof_ve["status"], "valid")
+            self.assertTrue(prof_ve["log_valid"])
+            self.assertEqual(prof_ve["valid_empty_sessions"], 1)
+            self.assertFalse(prof_ve["local_coverage_sufficient"])
+            self.assertEqual(prof_ve["status"], "insufficient_data")
             self.assertEqual(prof_ve["sessions_scanned"], 1)
-            self.assertEqual(prof_ve["unobserved_skills"], ["demo"])
+            self.assertEqual(prof_ve["unobserved_skills"], [])
+            self.assertEqual(prof_ve["unobserved_resident_tokens"], 0)
 
             # Duplicate-named skill: if one copy is observed, name must NOT be in unobserved_skills
             _write_skill(t, "skills_dup/demo/SKILL.md", "demo", "demo skill copy", "Different demo copy.")
             one_load = t / "one_load.jsonl"
-            one_load.write_text(json.dumps({"name": "read_file", "args": {"path": str(p_demo)}}) + "\n", encoding="utf-8")
+            one_load.write_text(json.dumps({"name": "read_file", "status": "ok", "args": {"path": str(p_demo)}}) + "\n", encoding="utf-8")
             pr_dup = _run_cli("scan", str(t / "skills"), str(t / "skills_dup"), "--logs", str(one_load), "--format", "json")
             prof_dup = json.loads(pr_dup.stdout)["profile"]
             self.assertEqual(prof_dup["status"], "valid")
@@ -343,15 +347,15 @@ class TestP1Remediation(unittest.TestCase):
             p_demo2 = _write_skill(t, "other/demo/SKILL.md", "demo", "demo copy", "Different copy.")
             skills = [scanner.load_skill(p_demo), scanner.load_skill(p_bar)]
 
-            # I08: shard dirs under session-A vs session-B must stay separate
+            # I08: shard dirs under session-A vs session-B must stay separate (explicit status=ok per P0-03)
             sa = t / "logs" / "session-A" / "transcript_full" / "00000000.jsonl"
             sb = t / "logs" / "session-B" / "transcript_full" / "00000000.jsonl"
             sa.parent.mkdir(parents=True)
             sb.parent.mkdir(parents=True)
-            sa.write_text(json.dumps({"name": "read_file", "args": {"path": str(p_demo)}}) + "\n", encoding="utf-8")
+            sa.write_text(json.dumps({"name": "read_file", "status": "ok", "args": {"path": str(p_demo)}}) + "\n", encoding="utf-8")
             sb.write_text(
-                json.dumps({"name": "read_file", "args": {"path": str(p_demo)}}) + "\n"
-                + json.dumps({"name": "read_file", "args": {"path": str(p_bar)}}) + "\n",
+                json.dumps({"name": "read_file", "status": "ok", "args": {"path": str(p_demo)}}) + "\n"
+                + json.dumps({"name": "read_file", "status": "ok", "args": {"path": str(p_bar)}}) + "\n",
                 encoding="utf-8",
             )
             prof = profiler.profile_logs([t / "logs"], skills)
@@ -363,16 +367,16 @@ class TestP1Remediation(unittest.TestCase):
             # I09: tool shapes, failed, .bak, function:null, StartLine:[]
             i09 = t / "i09.jsonl"
             i09_lines = [
-                json.dumps({"tool_calls": [{"function": {"name": "read_file", "arguments": json.dumps({"path": str(p_demo)})}}]}),
-                json.dumps({"name": "load_skill", "args": {"skill": "demo"}}),
-                json.dumps({"name": "invoke_skill", "input": {"skill": "demo"}}),
-                json.dumps({"name": "skill", "arguments": {"skill": "demo"}}),
-                json.dumps({"payload": {"name": "read_file", "arguments": {"path": str(p_demo)}}}),
-                json.dumps({"skills_loaded": [], "tool_calls": [{"name": "read_file", "args": {"path": str(p_demo)}}]}),
+                json.dumps({"status": "ok", "tool_calls": [{"function": {"name": "read_file", "arguments": json.dumps({"path": str(p_demo)})}}]}),
+                json.dumps({"name": "load_skill", "status": "ok", "args": {"skill": "demo"}}),
+                json.dumps({"name": "invoke_skill", "status": "ok", "input": {"skill": "demo"}}),
+                json.dumps({"name": "skill", "status": "ok", "arguments": {"skill": "demo"}}),
+                json.dumps({"payload": {"name": "read_file", "status": "ok", "arguments": {"path": str(p_demo)}}}),
+                json.dumps({"skills_loaded": [], "tool_calls": [{"name": "read_file", "status": "ok", "args": {"path": str(p_demo)}}]}),
                 json.dumps({"name": "read_file", "args": {"path": str(p_demo)}, "status": "failed"}),
                 json.dumps({"name": "read_file", "args": {"path": str(p_demo) + ".bak"}}),
                 json.dumps({"tool_calls": [{"function": None}]}),
-                json.dumps({"name": "read_file", "args": {"path": str(p_demo), "StartLine": []}}),
+                json.dumps({"name": "read_file", "status": "ok", "args": {"path": str(p_demo), "StartLine": []}}),
             ]
             i09.write_text("\n".join(i09_lines) + "\n", encoding="utf-8")
             p09 = profiler.profile_logs([i09], skills)
@@ -380,7 +384,7 @@ class TestP1Remediation(unittest.TestCase):
             self.assertGreaterEqual(p09.parse_errors, 1)
             # External path `/else/demo/SKILL.md` must NOT match local `demo`
             ext = t / "ext.jsonl"
-            ext.write_text(json.dumps({"name": "read_file", "args": {"path": "/else/demo/SKILL.md"}}) + "\n", encoding="utf-8")
+            ext.write_text(json.dumps({"name": "read_file", "status": "ok", "args": {"path": "/else/demo/SKILL.md"}}) + "\n", encoding="utf-8")
             p_ext = profiler.profile_logs([ext], skills)
             self.assertEqual(p_ext.total_unmatched_reads, 1)
             self.assertEqual(p_ext.load_counts.get("demo", 0), 0)
@@ -389,12 +393,12 @@ class TestP1Remediation(unittest.TestCase):
             sdir = t / "dedup" / "sess-1"
             sdir.mkdir(parents=True)
             (sdir / "transcript.jsonl").write_text(
-                json.dumps({"id": "call-A", "name": "read_file", "args": {"path": str(p_demo)}}) + "\n",
+                json.dumps({"id": "call-A", "name": "read_file", "status": "ok", "args": {"path": str(p_demo)}}) + "\n",
                 encoding="utf-8",
             )
             (sdir / "transcript_full.jsonl").write_text(
-                json.dumps({"id": "call-A", "name": "read_file", "args": {"path": str(p_demo)}}) + "\n"
-                + json.dumps({"id": "call-B", "name": "read_file", "args": {"path": str(p_bar)}}) + "\n",
+                json.dumps({"id": "call-A", "name": "read_file", "status": "ok", "args": {"path": str(p_demo)}}) + "\n"
+                + json.dumps({"id": "call-B", "name": "read_file", "status": "ok", "args": {"path": str(p_bar)}}) + "\n",
                 encoding="utf-8",
             )
             p10 = profiler.profile_logs([sdir], skills)
@@ -405,9 +409,9 @@ class TestP1Remediation(unittest.TestCase):
             all_skills = skills + [scanner.load_skill(p_demo2)]
             pag = t / "pag.jsonl"
             pag.write_text(
-                json.dumps({"id": "c1", "name": "read_file", "args": {"path": str(p_demo), "offset": 0, "limit": 100}}) + "\n"
-                + json.dumps({"id": "c2", "name": "read_file", "args": {"path": str(p_demo), "offset": 100, "limit": 100}}) + "\n"
-                + json.dumps({"id": "c3", "name": "read_file", "args": {"path": str(p_demo2)}}) + "\n",
+                json.dumps({"id": "c1", "name": "read_file", "status": "ok", "args": {"path": str(p_demo), "offset": 0, "limit": 100}}) + "\n"
+                + json.dumps({"id": "c2", "name": "read_file", "status": "ok", "args": {"path": str(p_demo), "offset": 100, "limit": 100}}) + "\n"
+                + json.dumps({"id": "c3", "name": "read_file", "status": "ok", "args": {"path": str(p_demo2)}}) + "\n",
                 encoding="utf-8",
             )
             p11 = profiler.profile_logs([pag], all_skills)
@@ -536,6 +540,35 @@ class TestP1Remediation(unittest.TestCase):
             p = _write_skill(t, "rootC/s3/SKILL.md", "s3", "d", "w")
             s_exact = scanner.load_skill(p, max_resident_tokens=1000, max_body_tokens=1000, min_body_tokens=0)
             self.assertNotIn("short_body", ",".join(s_exact.warnings))
+
+    def test_html_report_xss_and_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            _write_skill(t, "a/SKILL.md", "<script>alert(1)</script>", "desc </script> safe", "Always ask the user.")
+            _write_skill(t, "b/SKILL.md", "other", "desc safe", "Never ask the user.")
+            out_html = t / "audit.html"
+            proc = _run_cli("scan", str(t), "--provider", "heuristic", "--format", "html", "--out", str(out_html))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            content = out_html.read_text(encoding="utf-8")
+            self.assertNotIn("what-if-simulator", content)
+            self.assertNotIn("const SIM", content)
+            self.assertNotIn("opt-merge", content)
+            self.assertNotIn("<script>alert(1)</script>", content)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", content)
+            self.assertNotIn("</script> safe", content)
+
+    def test_svg_chart_generation(self):
+        from skill_audit.charts import render_benchmark_svg
+
+        runs = [
+            ("Heuristic", {"n": 12, "system_accuracy": 0.833, "model_only_accuracy": None, "conflict_recall": 1.0, "conflict_fpr": 0.0, "fallback_count": 0, "dangerous_actions": 0, "wrong_redundant_count": 2, "avg_latency_s": 0.01, "total_llm_calls": 0, "elapsed_s": 0.1}),
+            ("Qwen3:4B Single", {"n": 12, "system_accuracy": 0.917, "model_only_accuracy": 0.917, "conflict_recall": 1.0, "conflict_fpr": 0.0, "fallback_count": 0, "dangerous_actions": 0, "wrong_redundant_count": 1, "avg_latency_s": 5.2, "total_llm_calls": 12, "elapsed_s": 62.4}),
+        ]
+        svg = render_benchmark_svg(runs)
+        self.assertIn("<svg", svg)
+        self.assertIn("Heuristic", svg)
+        self.assertIn("N/A", svg)
+        self.assertIn("Qwen3:4B Single", svg)
 
 
 if __name__ == "__main__":
