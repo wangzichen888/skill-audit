@@ -186,4 +186,4 @@ Please open an issue with a minimal sanitized `SKILL.md` or JSONL sample before 
 
 ## License
 
-No `LICENSE` file is bundled in this early preview repository yet. Please contact the maintainer before redistributing or incorporating this code into other projects.
+MIT License. See [LICENSE](LICENSE) for full terms.
