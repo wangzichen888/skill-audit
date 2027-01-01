@@ -1,33 +1,10 @@
 # skill-audit
 
-> **Early Preview / Experimental (`v0.2.0`)** — A lightweight, local-first CLI for auditing Agent `SKILL.md` collections, detecting duplicate copies, inspecting token inventory, and surfacing potential instruction conflicts.
+An offline, read-only CLI for listing Agent Skills, comparing same-name copies, and checking `SKILL.md` metadata across directories.
 
-`skill-audit` helps you inventory dozens or hundreds of `SKILL.md` files offline, spot identical and diverging same-name copies across directories, check frontmatter hygiene, and narrow down pairs that deserve manual conflict review — without modifying your files or making network calls.
+Version `0.2.1` requires **Python 3.10+** and has **zero mandatory third-party dependencies**.
 
-*Note: `skill-audit` does **not** automatically optimize agents, guarantee reduced runtime token bills, or decide which skills are safe to delete. Discovered file counts do not necessarily equal registered or active runtime skills.*
-
-## When to Use It
-
-- You installed many Agent Skills from different sources and want one local inventory.
-- You maintain multiple skill directories (global, plugin, workspace) and want to find duplicate names or diverging copies.
-- You want to inspect description sizes, missing YAML fields, and candidate instruction conflicts before reviewing them manually.
-- You want deterministic, machine-readable JSON or Markdown output for another script or AI agent.
-
-## Core Features
-
-- **Multi-root discovery & filtering**: scans one or more directories while skipping common backup, cache, and marketplace directories by default (configurable with `--include-backups` / `--include-dir`).
-- **Frontmatter & field diagnostics**: checks YAML parsing, duplicate keys, missing `name`/`description`, and physical line offsets (optional strict `PyYAML` support).
-- **Duplicate copy detection**: groups same-name skills across paths, reports content hashes, and separates `identical_content: true` copies from diverging versions.
-- **Per-root token inventory**: estimates resident catalog (`name` + `description`) and on-demand body sizes with configurable warning thresholds (`120` / `2500` / `40` by default). Uses pure-local heuristic estimation by default.
-- **Dual-channel conflict candidate recall**: pairs bilingual (English/Chinese) text similarity with opposing-policy hints, outputting verbatim quotes and physical source line references where available.
-- **Safe read-only outputs**: Markdown, JSON (omits full `SKILL.md` bodies unless `--include-body`), and a standalone read-only HTML viewer.
-- **Overwrite protection**: refuses to overwrite any input file, any existing file inside protected input directories (including excluded subdirectories like `backup/`), existing directories, or hardlinks, failing closed on identity-check errors.
-
-## Installation
-
-Requires **Python 3.10+**. The core CLI has **zero mandatory third-party dependencies**.
-
-### Install from source checkout (wheel / editable)
+## Install
 
 ```bash
 git clone https://github.com/wangzichen888/skill-audit.git
@@ -35,7 +12,7 @@ cd skill-audit
 python -m pip install .
 ```
 
-### Run directly from source (no install required)
+To run from a source checkout without installing:
 
 ```bash
 # Windows PowerShell
@@ -46,42 +23,16 @@ python -B -m skill_audit --version
 PYTHONPATH=src python3 -B -m skill_audit --version
 ```
 
-### Optional extras
+## Quick Start
+
+Scan the 5 bundled example skills (all have unique names, no logs or model services required):
 
 ```bash
-python -m pip install ".[yaml]"      # Strict PyYAML frontmatter parsing
-python -m pip install ".[tiktoken]"  # Opt-in cl100k_base counting (local cache only)
-python -m pip install ".[llm]"       # Opt-in single-pass LLM review (ollama / openai-compatible)
+skill-audit scan examples/skills
+skill-audit scan examples/skills --format json
 ```
 
-## Quick Start (3 Minutes, Bundled Examples)
-
-The repository includes 5 sanitized example skills under `examples/skills/` and a matching sample log at `examples/sample_sessions.jsonl`.
-
-### After installing (`skill-audit` command)
-
-```bash
-# Check version and help
-skill-audit --version
-skill-audit scan --help
-
-# 1. Markdown report (offline, heuristic baseline)
-skill-audit scan examples/skills --logs examples/sample_sessions.jsonl --provider heuristic --format md
-
-# 2. Machine-readable JSON report
-skill-audit scan examples/skills --logs examples/sample_sessions.jsonl --provider heuristic --format json
-
-# 3. Standalone read-only HTML viewer (saved outside input dirs)
-skill-audit scan examples/skills --logs examples/sample_sessions.jsonl --provider heuristic --format html --out audit.html
-```
-
-### From a source checkout without installing
-
-Replace `skill-audit` with `python -B -m skill_audit` (with `PYTHONPATH=src` set).
-
-## Example Output
-
-Actual output from `python -B -m skill_audit scan examples/skills --logs examples/sample_sessions.jsonl --provider heuristic --format md`:
+Actual output from `skill-audit scan examples/skills`:
 
 ```markdown
 # Skill Audit Report
@@ -92,97 +43,67 @@ Actual output from `python -B -m skill_audit scan examples/skills --logs example
 - **Estimated on-demand body inventory**: `149` tok
 - **Thresholds**: collision=`0.2`, resident>`120`, body>`2500` / <`40`
 - **Candidate funnel**: `10` pairs -> `1` recalled (text=`1`, policy=`1`) -> `1` selected (family_capped=`0`, top_k_capped=`0`)
-- **Log analysis status**: `valid` (sessions_with_events=`4`, skill_reads=`9`, deduped_events=`0`, skipped_shadow_logs=`0`, failed_attempts=`0`, unconfirmed=`0`, orphan_results=`0`, status_conflicts=`0`, ambiguous_reads=`0`)
-- **Unobserved skill files**: `0` / `5` (unobserved unique names: `0`, resident inventory: `0` tok — never auto-delete based on 0 loads)
-- **Same-range duplicate reads**: `1`
+- **Log analysis status**: `not_analyzed` (`--logs` not provided)
 
 ## Top Skills by Resident Catalog Cost
 | Skill | Resident Tok | Body Tok | Loads (by path) | Warnings |
 | :--- | ---: | ---: | ---: | :--- |
-| `conventional-commits` | 24 | 32 | 1 | short\_body\(32tok&lt;40\) |
-| `python-linter-check` | 23 | 29 | 2 | short\_body\(29tok&lt;40\) |
-| `git-commit-helper` | 22 | 30 | 2 | short\_body\(30tok&lt;40\) |
-| `paper-pdf-digest` | 20 | 29 | 1 | short\_body\(29tok&lt;40\) |
-| `pdf-reader` | 17 | 29 | 3 | short\_body\(29tok&lt;40\) |
+| `conventional-commits` | 24 | 32 | - | short\_body\(32tok&lt;40\) |
+| `python-linter-check` | 23 | 29 | - | short\_body\(29tok&lt;40\) |
+| `git-commit-helper` | 22 | 30 | - | short\_body\(30tok&lt;40\) |
+| `paper-pdf-digest` | 20 | 29 | - | short\_body\(29tok&lt;40\) |
+| `pdf-reader` | 17 | 29 | - | short\_body\(29tok&lt;40\) |
 
 ## Candidate Pairs (Text Overlap + Opposing Policy Recall)
 | Pair | Score | Channels | Desc Cos | Desc Jac | Shared Keywords |
 | :--- | ---: | :--- | ---: | ---: | :--- |
-| `conventional-commits` <-> `git-commit-helper` | 0.273 | `text_overlap,opposing_policy` | 0.276 | 0.214 | commit, git, messages |
-
-## Semantic Conflict / Redundancy Verdicts
-| Pair | Verdict | Action | Conf | Method | Evidence | Reason |
-| :--- | :--- | :--- | ---: | :--- | :--- | :--- |
-| <code>conventional-commits</code> <-> <code>git-commit-helper</code> | **`conflict`** | `resolve_conflict` | 0.72 | <code>heuristic</code> | grounded (A:L6 B:L3,L6) | Opposing confirmation\_policy directives in overlapping scope |
+| `conventional-commits` <-> `git-commit-helper` | 0.273 | `text_overlap,opposing_policy` | 0.276 | 0.214 | git, commit, messages |
 ```
 
-## Output Formats
+With `--format json`, the default output omits full `SKILL.md` bodies (pass `--include-body` to include them).
 
-| Format | Flag | Purpose |
-| :--- | :--- | :--- |
-| Markdown | `--format md` (default) | Human-readable summary, duplicate groups, top catalog entries, candidates, verdicts, and optional log notes. |
-| JSON | `--format json` | Structured output for scripts and agents. Omits full `SKILL.md` bodies unless `--include-body` is explicitly passed. |
-| HTML | `--format html` | Single-file, zero-CDN read-only report viewer for local browsing. No savings simulator or removal toggles. |
+## What the Core CLI Does
 
-Actions emitted by verdicts are strictly `resolve_conflict`, `manual_review`, or `keep_observe` — never automatic deletion or merging.
+- **Multi-root inventory**: scans one or more directories while skipping common backup, cache, and marketplace folders by default (override with `--include-backups` or `--include-dir`).
+- **Duplicate copy comparison**: groups same-name `SKILL.md` files across paths with content hashes and reports `identical_content: true` vs diverging copies.
+- **Metadata diagnostics**: checks YAML frontmatter, duplicate keys, missing `name` or `description`, and configurable length warnings (`120` / `2500` / `40`).
+- **Safe read-only outputs**: Markdown (`--format md`, default) and JSON (`--format json`) to stdout or `--out`. Input overwrite protection blocks writing over any input file, any existing file inside protected input directories (including excluded subdirectories like `backup/`), existing directories, and hardlinks, failing closed on identity-check errors.
+- **Default offline behavior**: default `--tokenizer heuristic` performs pure-local token estimation with zero downloads; default `--provider none` lists candidate pairs without calling any classifier or model.
 
-## Experimental & Optional Features
+## Optional & Experimental Features
 
-The following features are **experimental** and not required for core static auditing:
+All entries below are kept for compatibility and are **not** required for static inventory:
 
-- **Dynamic JSONL log profiling (`--logs`)**: correlates tool requests and status receipts, separates `valid` log structure from `local_coverage_sufficient`, and suppresses `unobserved_skills` when zero confirmed local reads are present. Log schemas vary across agents, so treat counts as observational hints.
-- **Single-pass LLM semantic review (`--provider ollama` or `--provider openai`)**: strictly opt-in. **Payload disclosure:** `skill-audit` sends `name`, `description`, and body excerpts (capped at `2400` chars per skill body and `600` chars per description). **For short skills under `2400` characters, the entire skill body is sent to the configured endpoint.** Review your endpoint privacy terms before using remote APIs.
-- **Optional `tiktoken` counting (`--tokenizer tiktoken`)**: only attempts to load `cl100k_base` when explicitly requested **and** a local cache directory already contains data. Default scanning always uses local `heuristic` estimation with zero network calls.
-- **Frozen / experimental**: `--review-mode debate` is retained only for historical comparison and is not recommended for regular use.
-- **Developer utilities**: `python -m skill_audit eval` evaluates heuristic/LLM detectors on JSONL benchmarks; `python -m skill_audit.charts` renders grouped SVG comparison charts from eval JSON files.
+- **Heuristic conflict review (`--provider heuristic`)**: optional local rule-based review on selected candidates (default `--provider none` still computes candidates but emits no `verdicts`).
+- **Standalone HTML viewer (`--format html`)**: single-file, zero-CDN read-only report for browsing inventory and candidates locally.
+- **Dynamic JSONL log profiling (`--logs <path>`)**: experimental observation of read attempts, call-level status correlation, duplicate reads, and coverage gaps. Log schemas vary across agents.
+- **Single-pass LLM review (`--provider ollama` or `--provider openai`)**: strictly opt-in (`pip install ".[llm]"`). **Payload disclosure:** sends `name`, `description` (up to `600` chars), and body excerpts (up to `2400` chars); **for short skills under `2400` characters, the full skill body is sent to the configured endpoint.**
+- **Frozen / experimental**: `--review-mode debate` is retained only for historical traceability and is not recommended.
+- **Optional `PyYAML` & `tiktoken`**: `pip install ".[yaml]"` enables strict PyYAML parsing; `pip install ".[tiktoken]"` allows opt-in `--tokenizer tiktoken` only when a local cache directory is already populated.
+- **Developer utilities**: `skill-audit eval` runs heuristic or LLM evaluations on JSONL benchmarks; `python -m skill_audit.charts` renders grouped SVG comparison charts from eval JSON files.
 
-## Benchmarks (Small Diagnostic Sets)
+## Scope & Limitations
 
-Current heuristic baselines run with `python -B -m skill_audit eval`:
+- **Discovered != enabled**: files found on disk may include disabled plugins, archives, or workspace-scoped skills not active in your current session.
+- **Estimated tokens != bill**: length estimates are rough inventory figures across discovered roots, not a guaranteed single-turn prompt cost or savings forecast.
+- **Zero reads != safe to delete**: rare safety, recovery, or migration skills may not appear in a short log window.
+- **Candidates have false positives and false negatives**: text overlap and opposing-policy recall are sorting heuristics, not definitive conflict judgments. Heuristic verdicts only emit `resolve_conflict`, `manual_review`, or `keep_observe` — never automatic deletion or merging.
+- **Small pre-paired diagnostic tests**: `benchmarks/skill_pairs.jsonl` (`18/20` heuristic) and `benchmarks/stress_pairs.jsonl` (`10/12` heuristic, `0` dangerous actions) evaluate pre-paired synthetic cases only and do **not** measure full-directory candidate screening or real-world accuracy. See [docs/assets/benchmark_comparison.svg](docs/assets/benchmark_comparison.svg) for an archived historical reference chart.
+- **Other known limits**: multi-line YAML `description` line mapping may be offset; non-adjacent negations exceed simple regex rules; Markdown escaping keeps literal backslashes on Windows paths for CommonMark safety. Primarily tested on Windows (CP936 and UTF-8); Linux runtime testing, non-elevated Windows symlinks, and installed `tiktoken` cold/warm caches are not yet verified.
 
-| Benchmark | Pairs (`n`) | System Acc | Quote Matched | Conflict Prec / Rec / FPR | Dangerous Actions |
-| :--- | ---: | ---: | ---: | :--- | ---: |
-| `benchmarks/skill_pairs.jsonl` | 20 | 90.0% (18/20) | 7/7 (`not_provided`: 13) | 100.0% / 100.0% / 0.0% | 0 |
-| `benchmarks/stress_pairs.jsonl` | 12 | 83.3% (10/12) | 8/8 (`not_provided`: 4) | 100.0% / 100.0% / 0.0% | 0 |
-
-*Limitations:* Both sets are small synthetic diagnostic benchmarks (`stress_pairs.jsonl` contains 7 rewrites and 0 redundant positives; 2 complementary pairs are currently mislabeled `redundant` by the heuristic overlap rule). Do not treat these numbers as real-world population accuracy. An archived historical SVG comparison is kept at [docs/assets/benchmark_comparison.svg](docs/assets/benchmark_comparison.svg) for reference only.
-
-## Privacy & Local Execution
-
-- Default scanning, profiling, Markdown/JSON/HTML generation, and `eval --provider heuristic` run **100% locally and offline** with Python stdlib.
-- No telemetry, no external CDNs, no automatic downloads, and no writes to your skill directories or logs.
-- Optional LLM review is never invoked unless you explicitly pass `--provider ollama` or `--provider openai`.
-
-## Known Limitations
-
-- **Multi-line YAML descriptions**: physical line mapping for quotes inside folded/literal multi-line YAML `description` blocks may be offset.
-- **Non-adjacent negations & complex semantics**: heuristic rules cover common English/Chinese opposing policy phrases and direct negations, not general natural-language reasoning.
-- **External path duplicate reads**: duplicate-read counts on unmatched external paths are observational hints only.
-- **Markdown escaping on Windows paths**: defensive escaping for CommonMark safety can render backslashes/punctuation literally in prose cells.
-- **Platform & optional-dependency verification**: tested primarily on Windows (CP936 and UTF-8 modes). Real Linux runtime testing, Windows symlink creation (without elevated privileges), and installed `tiktoken` cold/warm cache verification are not yet completed.
-- **No automatic conflict resolution or savings prediction**: findings require human review.
-
-## Roadmap (Feedback-Driven)
-
-1. Gather real-world usage feedback on static inventory and duplicate reporting.
-2. Expand real, anonymized agent log fixtures only where users actively need dynamic profiling.
-3. Improve multi-line YAML line mapping and Markdown readability based on reported issues.
-4. Decide on formal licensing and PyPI packaging once the CLI interface stabilizes.
-
-## Testing & Contributing
-
-Run the offline test suite (no third-party dependencies or network required):
+## Testing
 
 ```bash
-# Source checkout
 PYTHONPATH=src python -B -m unittest discover -s tests -v
+```
 
-# On Windows (verify both CP936 and UTF-8)
+On Windows, verify both default CP936 and UTF-8 modes:
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
 python -X utf8=0 -B -m unittest discover -s tests -v
 python -X utf8 -B -m unittest discover -s tests -v
 ```
-
-Please open an issue with a minimal sanitized `SKILL.md` or JSONL sample before proposing larger changes. Keep changes focused, preserve offline stdlib compatibility for the core CLI, and do not commit private logs or API keys.
 
 ## License
 

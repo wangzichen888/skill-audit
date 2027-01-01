@@ -638,14 +638,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="skill-audit",
-        description="Lightweight offline read-only inventory & static conflict-candidate auditor for Agent SKILL.md packs.",
+        description="Offline, read-only CLI for listing Agent Skills, comparing same-name copies, and checking SKILL.md metadata across directories.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_scan = sub.add_parser("scan", help="Scan SKILL.md directories and optional transcript logs")
+    p_scan = sub.add_parser("scan", help="List SKILL.md files, duplicate groups, metadata diagnostics, and optional candidates/logs")
     p_scan.add_argument("dirs", nargs="+", help="One or more directories containing SKILL.md files")
-    p_scan.add_argument("--logs", nargs="*", help="Optional JSONL transcript files or directories")
+    p_scan.add_argument("--logs", nargs="*", help="Optional (experimental) JSONL transcript files or directories")
     p_scan.add_argument("--include-backups", action="store_true", help="Do not skip backup/cache/marketplace dirs")
     p_scan.add_argument("--include-dir", action="append", help="Explicitly allow a dir name normally excluded")
     p_scan.add_argument("--threshold", type=float, default=0.20, help="Minimum text-overlap score in [0, 1]")
@@ -654,9 +654,9 @@ def main() -> int:
     p_scan.add_argument("--max-resident-tokens", type=int, default=120, help="Resident entry warning threshold (strict >)")
     p_scan.add_argument("--max-body-tokens", type=int, default=2500, help="Body size warning threshold (strict >)")
     p_scan.add_argument("--min-body-tokens", type=int, default=40, help="Short body warning threshold (strict <)")
-    p_scan.add_argument("--provider", choices=["none", "heuristic", "ollama", "openai"], default="none")
+    p_scan.add_argument("--provider", choices=["none", "heuristic", "ollama", "openai"], default="none", help="Optional conflict review: none (default; still lists candidates), heuristic, ollama, or openai")
     p_scan.add_argument("--review-mode", choices=["single", "debate"], default="single", help="single (default); debate is frozen/experimental")
-    p_scan.add_argument("--tokenizer", choices=["heuristic", "tiktoken"], default="heuristic", help="Default local heuristic (zero network); tiktoken uses populated local cache only")
+    p_scan.add_argument("--tokenizer", choices=["heuristic", "tiktoken"], default="heuristic", help="Token estimator: heuristic (default, offline) or tiktoken (local cache only)")
     p_scan.add_argument("--model", default=None)
     p_scan.add_argument("--base-url", default=None)
     p_scan.add_argument("--format", choices=["md", "json", "html"], default="md")

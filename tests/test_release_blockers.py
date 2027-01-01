@@ -767,5 +767,105 @@ class TestP0AndP1Convergence(unittest.TestCase):
             self.assertEqual(pbad.total_unmatched_reads, 1)
 
 
+class _CountingRegex:
+    def __init__(self, pattern, counter: dict[tuple[str, str], int], key: tuple[str, str]):
+        self._pat = pattern
+        self._counter = counter
+        self._key = key
+
+    def search(self, text: str):
+        self._counter[self._key] = self._counter.get(self._key, 0) + 1
+        return self._pat.search(text)
+
+
+class TestP0PolicyHintPrecompute(unittest.TestCase):
+    @staticmethod
+    def _ref_has_opposing(text_a: str, text_b: str) -> bool:
+        for _, pat_pos, pat_neg in scanner._POLICY_RECALL_HINTS:
+            a_pos, a_neg = bool(pat_pos.search(text_a)), bool(pat_neg.search(text_a))
+            b_pos, b_neg = bool(pat_pos.search(text_b)), bool(pat_neg.search(text_b))
+            if (a_pos and b_neg) or (a_neg and b_pos):
+                return True
+        return False
+
+    def test_precompute_equivalence_and_linear_regex_count(self):
+        texts = {
+            "en_ask": "deploy helper\nAlways ask the user before running.",
+            "en_no_ask": "deploy helper\nNever ask for confirmation.",
+            "zh_ask": "部署工具\n执行前先问用户确认。",
+            "zh_no_ask": "部署工具\n不要问用户，直接执行。",
+            "both_sides_confirm": "workflow\nAlways ask on prod. Never ask on local.",
+            "only_test_skip": "ci helper\nSkip tests in drafts.",
+            "only_lang_en": "writer\nAlways respond in English.",
+            "empty_body": "empty desc\n",
+        }
+        names = list(texts.keys())
+        # Verify exact pairwise equivalence across EN/ZH, swaps, bidirectional, cross-rule, empty body
+        for na in names:
+            fa = scanner._extract_policy_hint_flags(texts[na])
+            for nb in names:
+                fb = scanner._extract_policy_hint_flags(texts[nb])
+                expected = self._ref_has_opposing(texts[na], texts[nb])
+                actual = scanner._flags_have_opposing_policy_hint(fa, fb)
+                self.assertEqual(actual, expected, f"Mismatch for ({na}, {nb})")
+
+        # Cross-rule must NOT match (testing skip vs language English)
+        self.assertFalse(
+            scanner._flags_have_opposing_policy_hint(
+                scanner._extract_policy_hint_flags(texts["only_test_skip"]),
+                scanner._extract_policy_hint_flags(texts["only_lang_en"]),
+            )
+        )
+        # Same text hitting both sides of one rule keeps bidirectional hit against itself
+        self.assertTrue(
+            scanner._flags_have_opposing_policy_hint(
+                scanner._extract_policy_hint_flags(texts["both_sides_confirm"]),
+                scanner._extract_policy_hint_flags(texts["both_sides_confirm"]),
+            )
+        )
+
+        # Count regex executions across dedup, same-name differing content, empty body, and mutation across scans
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            p1 = _write_skill(t, "r1/dup/SKILL.md", "dup", "alpha desc", "Always ask the user.")
+            _write_skill(t, "r2/dup/SKILL.md", "dup", "alpha desc", "Always ask the user.")  # exact dup -> collapsed
+            _write_skill(t, "r3/dup/SKILL.md", "dup", "alpha desc", "Never ask.")  # same name, differing content
+            _write_skill(t, "r4/empty/SKILL.md", "empty", "empty desc", "")  # empty body
+            _write_skill(t, "r5/zh/SKILL.md", "zh", "部署", "先问用户。")
+            _write_skill(t, "r6/both/SKILL.md", "both", "mixed", "Always ask. Never ask.")
+
+            orig_hints = scanner._POLICY_RECALL_HINTS
+            counts: dict[tuple[str, str], int] = {}
+            wrapped_hints = [
+                (
+                    label,
+                    _CountingRegex(pat_pos, counts, (label, "pos")),
+                    _CountingRegex(pat_neg, counts, (label, "neg")),
+                )
+                for label, pat_pos, pat_neg in orig_hints
+            ]
+
+            with patch.object(scanner, "_POLICY_RECALL_HINTS", wrapped_hints):
+                res1 = scanner.scan_skills([t], threshold=0.20, top_k=50, max_per_family=0)
+
+            retained = res1["skill_count"] - res1["collision_stats"]["dedup_identical_copies"]
+            self.assertEqual(res1["skill_count"], 6)
+            self.assertEqual(retained, 5)
+            # Each retained skill executes each rule's pos and neg regex AT MOST ONCE
+            for label, _, _ in orig_hints:
+                self.assertEqual(counts[(label, "pos")], retained, f"{label} pos count")
+                self.assertEqual(counts[(label, "neg")], retained, f"{label} neg count")
+
+            # Verify consecutive scans reflect body mutation (no stale cross-scan cache)
+            counts_before = dict(counts)
+            _write_skill(t, "r1/dup/SKILL.md", "dup", "alpha desc", "Read-only; never modify.")
+            res2 = scanner.scan_skills([t], threshold=0.20, top_k=50, max_per_family=0)
+            self.assertEqual(res2["collision_stats"]["dedup_identical_copies"], 0)
+            self.assertNotEqual(res1["skills"][0].content_hash, res2["skills"][0].content_hash)
+            # Wrapped counter was NOT retained after exiting patch context
+            self.assertEqual(counts, counts_before)
+            self.assertTrue(p1.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

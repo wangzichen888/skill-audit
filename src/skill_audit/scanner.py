@@ -673,13 +673,33 @@ def _family_key(skill_a: str, skill_b: str) -> str:
     return f"{skill_a.lower()}::{skill_b.lower()}"
 
 
-def _has_opposing_policy_hint(text_a: str, text_b: str) -> bool:
-    for _, pat_pos, pat_neg in _POLICY_RECALL_HINTS:
-        a_pos, a_neg = bool(pat_pos.search(text_a)), bool(pat_neg.search(text_a))
-        b_pos, b_neg = bool(pat_pos.search(text_b)), bool(pat_neg.search(text_b))
+def _extract_policy_hint_flags(text: str) -> tuple[tuple[bool, bool], ...]:
+    """Precompute `(pos_match, neg_match)` flags per rule in `_POLICY_RECALL_HINTS` order.
+
+    Each rule's positive and negative regexes are evaluated independently so a
+    single text matching both sides preserves its original bidirectional behavior.
+    """
+    return tuple(
+        (bool(pat_pos.search(text)), bool(pat_neg.search(text)))
+        for _, pat_pos, pat_neg in _POLICY_RECALL_HINTS
+    )
+
+
+def _flags_have_opposing_policy_hint(
+    flags_a: tuple[tuple[bool, bool], ...],
+    flags_b: tuple[tuple[bool, bool], ...],
+) -> bool:
+    for (a_pos, a_neg), (b_pos, b_neg) in zip(flags_a, flags_b):
         if (a_pos and b_neg) or (a_neg and b_pos):
             return True
     return False
+
+
+def _has_opposing_policy_hint(text_a: str, text_b: str) -> bool:
+    return _flags_have_opposing_policy_hint(
+        _extract_policy_hint_flags(text_a),
+        _extract_policy_hint_flags(text_b),
+    )
 
 
 def _detect_collisions_with_stats(
@@ -724,6 +744,8 @@ def _detect_collisions_with_stats(
     desc_tokens = [tokenize(f"{s.name} {s.description}") for s in unique_skills]
     body_tokens = [tokenize(s.body) for s in unique_skills]
     full_texts = [f"{s.description}\n{s.body}" for s in unique_skills]
+    # Precompute policy-hint regex flags once per retained skill (scan-local only)
+    policy_flags = [_extract_policy_hint_flags(txt) for txt in full_texts]
     desc_vecs = _tfidf_vectors(desc_tokens)
     body_vecs = _tfidf_vectors(body_tokens)
 
@@ -743,7 +765,7 @@ def _detect_collisions_with_stats(
             if score >= threshold:
                 channels.append("text_overlap")
                 stats["text_overlap_hits"] += 1
-            if _has_opposing_policy_hint(full_texts[i], full_texts[j]):
+            if _flags_have_opposing_policy_hint(policy_flags[i], policy_flags[j]):
                 channels.append("opposing_policy")
                 stats["policy_hint_hits"] += 1
 
