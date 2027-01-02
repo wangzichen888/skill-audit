@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run offline unit tests
+        shell: bash
+        env:
+          PYTHONPATH: src
+          PYTHONIOENCODING: utf-8
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Run Windows default-encoding (non-UTF-8) tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONPATH: src
+        run: python -X utf8=0 -B -m unittest discover -s tests -v
+
+      - name: Install package and smoke-test outside repo
+        shell: bash
+        run: |
+          python -m pip install . --no-deps
+          REPO_DIR="$(pwd)"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cd "$TMP_DIR"
+          skill-audit --version
+          python -m skill_audit --version
+          skill-audit scan "$REPO_DIR/examples/skills" --format json > "$TMP_DIR/scan.json"
+          skill-audit eval --benchmark "$REPO_DIR/benchmarks/skill_pairs.jsonl" --provider heuristic
