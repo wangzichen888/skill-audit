@@ -1,7 +1,7 @@
 [project]
 name = "skill-audit"
-version = "0.2.1"
-description = "Offline, read-only CLI for listing Agent Skills, comparing same-name copies, and checking SKILL.md metadata across directories."
+version = "0.3.0"
+description = "Offline, read-only CLI for checking Agent Skill references, comparing same-name packages and inspecting SKILL.md metadata."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .findings import grouped_findings
+from .resources import package_details
 from .conflicts import classify_pair_debate, classify_pair_heuristic, classify_pair_llm
 from .profiler import _collect_jsonl_files, profile_logs
 from .safety import validate_out_path
@@ -52,6 +54,13 @@ def _canon_path(p: Path) -> str:
     return resolved.lower() if os.name == "nt" else resolved
 
 
+def _literal(value: str) -> str:
+    """Keep ordinary paths readable in a terminal and protect Markdown delimiters."""
+    if not value or any(c in value for c in "`|\r\n"):
+        return _md_code(value)
+    return f"`{value}`"
+
+
 def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
     sep = "<->" if ascii_mode else "↔"
     lines: list[str] = []
@@ -64,6 +73,41 @@ def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
     )
     if report.get("skipped_excluded_dirs", 0):
         lines.append(f"- **Excluded backup/cache/marketplace dirs**: `{report['skipped_excluded_dirs']}`")
+    findings = grouped_findings(report["skills"])
+    totals = Counter()
+    for priority, _, _, locations in findings:
+        totals[priority] += len(locations)
+    lines.append(
+        f"- **Findings**: {totals['Review']} to review, {totals['Advisory']} advisory, "
+        f"{len(report.get('duplicate_groups', []))} same-name groups"
+    )
+
+    def append_findings(priority: str) -> None:
+        if totals[priority]:
+            lines.extend(["", f"## {priority} ({totals[priority]})"])
+        for level, code, advice, locations in findings:
+            if level != priority:
+                continue
+            lines.extend(["", f"**{_literal(code)}** ({len(locations)}) — {advice}"])
+            lines.extend(f"- {_literal(location)}" for location in locations)
+
+    append_findings("Review")
+    if report.get("duplicate_groups"):
+        lines.extend([
+            "", "## Duplicate Skill Name Groups",
+            "Compare SKILL.md and the scripts, references, assets and agents folders.",
+            "Copy numbers refer to the paths below. Values are SHA-256 prefixes or file states.",
+        ])
+        for g in report["duplicate_groups"]:
+            package = g.get("package", {})
+            status = package.get("status", "unchecked")
+            same = "same" if g["identical_content"] else "different"
+            lines.extend(["", f"### {_literal(g['name'])} — package {status} (SKILL.md text {same})"])
+            lines.extend(f"- #{i} {_literal(p)}" for i, p in enumerate(g["paths"], 1))
+            lines.extend(f"- {_literal(detail)}" for detail in package_details(package))
+
+    append_findings("Advisory")
+    lines.extend(["", "## Inventory"])
     lines.append(
         f"- **Estimated resident catalog inventory**: `{report['total_resident_tokens']}` tok "
         f"(sum across discovered roots — NOT a guaranteed single-turn bill)"
@@ -141,17 +185,6 @@ def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
                 f"{stats['resident_tokens']} | {stats['body_tokens']} |"
             )
 
-    if report.get("duplicate_groups"):
-        lines.append("")
-        lines.append("## Duplicate Skill Name Groups")
-        lines.append("| Skill | Copies | Identical Content | Paths |")
-        lines.append("| :--- | ---: | :--- | :--- |")
-        for g in report["duplicate_groups"]:
-            paths_str = "<br>".join(f"`{_md_escape(p)}`" for p in g["paths"])
-            lines.append(
-                f"| `{_md_escape(g['name'])}` | {g['count']} | `{g['identical_content']}` | {paths_str} |"
-            )
-
     lines.append("")
     lines.append("## Top Skills by Resident Catalog Cost")
     lines.append("| Skill | Resident Tok | Body Tok | Loads (by path) | Warnings |")
@@ -159,7 +192,7 @@ def _render_markdown(report: dict[str, Any], *, ascii_mode: bool = True) -> str:
     loads_by_path = prof["load_counts_by_path"] if (prof and prof["status"] == "valid") else {}
     top_skills = sorted(report["skills"], key=lambda s: s["resident_tokens"], reverse=True)[:15]
     for s in top_skills:
-        w = _md_escape(", ".join(s["warnings"])) if s["warnings"] else "-"
+        w = len(s["warnings"])
         ld = str(loads_by_path.get(s["path"], 0)) if (prof and prof["status"] == "valid") else "-"
         lines.append(
             f"| `{_md_escape(s['name'])}` | {s['resident_tokens']} | {s['body_tokens']} | {ld} | {w} |"
@@ -643,7 +676,7 @@ def main() -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_scan = sub.add_parser("scan", help="List SKILL.md files, duplicate groups, metadata diagnostics, and optional candidates/logs")
+    p_scan = sub.add_parser("scan", help="Check local references, compare same-name packages and list metadata warnings")
     p_scan.add_argument("dirs", nargs="+", help="One or more directories containing SKILL.md files")
     p_scan.add_argument("--logs", nargs="*", help="Optional (experimental) JSONL transcript files or directories")
     p_scan.add_argument("--include-backups", action="store_true", help="Do not skip backup/cache/marketplace dirs")

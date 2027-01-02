@@ -6,10 +6,14 @@ import hashlib
 import math
 import os
 import re
+import stat
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
+
+from .resources import RESOURCE_DIRS, check_reference, compare_packages
 
 # Directories skipped by default so backups, caches, binaries, and marketplace
 # catalogs are never miscounted as discovered active skills.
@@ -452,6 +456,7 @@ class SkillInfo:
     parse_status: str = "valid"
     frontmatter_diagnostics: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    warning_lines: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self, include_body: bool = False) -> dict[str, Any]:
         d = asdict(self)
@@ -533,6 +538,14 @@ def discover_skill_files(
             # Prune excluded subdirectories early so caches/marketplaces aren't traversed
             kept_subdirs: list[str] = []
             for sd in subdirs:
+                # os.walk(followlinks=False) can still descend into Windows junctions.
+                if os.name == "nt":
+                    try:
+                        attrs = (cur_path / sd).lstat().st_file_attributes
+                    except OSError:
+                        continue
+                    if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
                 if excluded and _is_excluded_dir(sd, excluded, included):
                     sd_path = cur_path / sd
                     ex_key = _canonical_path_key(sd_path)
@@ -579,6 +592,84 @@ def _compute_field_lines(raw: str, body: str, has_fm: bool) -> tuple[int, int]:
     return desc_line, body_start_line
 
 
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_RESOURCE_CODE_RE = re.compile(
+    r"(?:\./)?(?:" + "|".join(RESOURCE_DIRS) + r")/[\w./+-]+\.[\w-]+"
+)
+_LOCAL_HOME_PATH_PATTERNS = (
+    re.compile(r"[A-Za-z]:[/\\]Users[/\\]([A-Za-z0-9._\-\u4e00-\u9fff]+)[/\\]"),
+    re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/([A-Za-z0-9._-]+)/"),
+)
+_PLACEHOLDER_USERS = {
+    "user", "username", "yourname", "your-name", "your_name",
+    "alice", "bob", "example", "demo", "test", "dev", "admin", "me", "name",
+}
+_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("github_token", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
+]
+_PLACEHOLDER_SECRET_MARKERS = ("xxxx", "0000", "test", "example", "dummy", "placeholder")
+
+
+def _lint_skill_hygiene(path: Path, body: str, start: int) -> dict[str, int]:
+    """Record the first physical line of each distinct warning without quoting prose."""
+    findings: dict[str, int] = {}
+    checked: dict[str, str] = {}
+    fence = ""
+    for number, line in enumerate(body.strip().split("\n"), start):
+        for pat in _LOCAL_HOME_PATH_PATTERNS:
+            if any(m[1].lower() not in _PLACEHOLDER_USERS for m in pat.finditer(line)):
+                findings.setdefault("hardcoded_local_path", number)
+        for kind, pat in _SECRET_PATTERNS:
+            for match in pat.finditer(line):
+                if not any(marker in match[0].lower() for marker in _PLACEHOLDER_SECRET_MARKERS):
+                    findings.setdefault(f"possible_secret_leak:{kind}", number)
+                    break
+
+        # Ignore example code, but inspect literal inline paths to packaged resources.
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        targets = [(m[1], False) for m in _MD_LINK_RE.finditer(_INLINE_CODE_RE.sub(" ", line))]
+        if not re.match(r"^\s*(?:[-*+]\s+)?\**(?:examples?|示例|例如)\**\s*[:：]", line, re.I):
+            for m in _INLINE_CODE_RE.finditer(line):
+                if _RESOURCE_CODE_RE.fullmatch(m[0][1:-1]):
+                    targets.append((m[0][1:-1], True))
+        for target, inline in targets:
+            clean = target.split("#", 1)[0].split("?", 1)[0]
+            decoded = unquote(clean)
+            if (not decoded or _SCHEME_RE.match(decoded)
+                    or decoded.startswith(("/", "\\")) or any(c in decoded for c in "{}<>$*")):
+                continue
+            if decoded not in checked:
+                checked[decoded] = check_reference(path.parent, decoded)
+            status = checked[decoded]
+            if status == "present":
+                continue
+            if any(p.search(decoded) for _, p in _SECRET_PATTERNS) or any(
+                p.search(decoded) for p in _LOCAL_HOME_PATH_PATTERNS
+            ):
+                clean = "[redacted]"
+            if status == "unchecked":
+                code = "unchecked_reference"
+            elif inline:
+                # Inline paths can be generated outputs or illustrative examples.
+                code = "unresolved_inline_path"
+            else:
+                code = "broken_relative_link"
+            findings.setdefault(f"{code}:{clean}", number)
+    return findings
+
+
 def load_skill(
     path: Path,
     source_root: Path | None = None,
@@ -617,6 +708,10 @@ def load_skill(
         warnings.append(f"large_body({body_tokens}tok>{max_body_tokens})")
     if body_tokens < min_body_tokens:
         warnings.append(f"short_body({body_tokens}tok<{min_body_tokens})")
+    if "missing_name" in diags:
+        warnings.append("missing_name")
+    warning_lines = _lint_skill_hygiene(path, body, body_start_line)
+    warnings.extend(warning_lines)
 
     return SkillInfo(
         skill_id=_skill_id_for_path(path),
@@ -636,6 +731,7 @@ def load_skill(
         parse_status=parse_status,
         frontmatter_diagnostics=diags,
         warnings=warnings,
+        warning_lines=warning_lines,
     )
 
 
@@ -879,6 +975,7 @@ def scan_skills(
             "name": group[0].name,
             "count": len(group),
             "identical_content": len({g.content_hash for g in group}) == 1,
+            "package": compare_packages([Path(g.path) for g in group]),
             "paths": [g.path for g in group],
             "hashes": [g.content_hash for g in group],
         }

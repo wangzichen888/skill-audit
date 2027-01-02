@@ -1,9 +1,9 @@
 ---
 name: skill-audit
-description: Offline, read-only CLI for listing Agent Skills, comparing same-name copies, and checking SKILL.md metadata across directories.
+description: Check Agent Skills for missing local resources, compare same-name packages across installations and review SKILL.md metadata offline.
 ---
 
-# skill-audit (`0.2.1`)
+# skill-audit (`0.3.0`)
 
 Run offline, read-only inventory checks on Agent `SKILL.md` directories. Never auto-delete, modify, or overwrite user skills or logs.
 
@@ -16,7 +16,8 @@ Run offline, read-only inventory checks on Agent `SKILL.md` directories. Never a
    Optional extras: pass `--provider heuristic` for local rule-based verdicts, or `--logs <logs_dir>` for experimental JSONL log profiling.
 2. Review output carefully:
    - **Discovered != enabled**: directory counts include any `SKILL.md` outside excluded backup/cache folders, not necessarily active runtime skills.
-   - **Duplicate groups**: inspect exact paths, content hashes, and `identical_content` before making manual changes.
+   - **Findings**: start with Review, then check Advisory. Use `warning_lines` to locate body warnings. An inline path may be an example or a generated output.
+   - **Duplicate groups**: `identical_content` covers normalized SKILL.md text only. Inspect `package.status`, `differences` and `skipped` alongside the numbered paths. Byte comparisons cover the entry and files in scripts, references, assets and agents. Matching packages may both have missing dependencies.
    - **Token estimates != bill**: catalog and body estimates are inventory figures, not guaranteed prompt costs or savings forecasts.
    - **Candidates & verdicts**: heuristics have both false positives and false negatives; actions (`resolve_conflict`, `manual_review`, `keep_observe`) require human review.
    - **Zero reads != safe to delete**: when using experimental `--logs`, verify `local_coverage_sufficient` and never treat 0 observed reads as deletion advice.

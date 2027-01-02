@@ -19,6 +19,9 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from .findings import grouped_findings
+from .resources import package_details
+
 
 def _esc(val: Any) -> str:
     return html.escape(str(val if val is not None else ""), quote=True)
@@ -56,6 +59,18 @@ def render_html_report(report: dict[str, Any]) -> str:
         )
 
     skills = report.get("skills") or []
+    finding_rows = []
+    for level, rule, advice, locations in grouped_findings(skills):
+        paths = "<br>".join(f"<code>{_esc(item)}</code>" for item in locations)
+        finding_rows.append(
+            f"<tr><td>{level}</td><td><code>{_esc(rule)}</code> ({len(locations)})"
+            f"<br>{_esc(advice)}</td><td>{paths}</td></tr>"
+        )
+    findings_html = (
+        '<section class="panel"><h2>All findings</h2><table><thead>'
+        '<tr><th>Priority</th><th>Check</th><th>Locations</th></tr></thead>'
+        f'<tbody>{"".join(finding_rows)}</tbody></table></section>'
+    ) if finding_rows else ""
     loads_by_path = (
         (prof.get("load_counts_by_path") or {})
         if (prof and prof.get("local_coverage_sufficient"))
@@ -193,13 +208,17 @@ def render_html_report(report: dict[str, Any]) -> str:
             gname = _esc(g.get("name", ""))
             cnt = int(g.get("count", 0))
             ident = "Yes" if g.get("identical_content") else "No (differing content)"
-            plist = "<br>".join(f"<code>{_esc(p)}</code>" for p in (g.get("paths") or []))
-            rows.append(f"<tr><td><code>{gname}</code></td><td>{cnt}</td><td>{ident}</td><td>{plist}</td></tr>")
+            package = g.get("package", {})
+            status = _esc(package.get("status", "unchecked"))
+            plist = "<br>".join(f"#{i} <code>{_esc(p)}</code>" for i, p in enumerate(g.get("paths", []), 1))
+            details = "".join(f"<br><code>{_esc(item)}</code>" for item in package_details(package))
+            rows.append(f"<tr><td><code>{gname}</code></td><td>{cnt}</td><td>{ident}</td>"
+                        f"<td>{status}{details}</td><td>{plist}</td></tr>")
         dup_html = (
             '<section class="panel">'
             '<h2>Duplicate Skill Name Groups</h2>'
-            '<p class="muted">Review exact paths and content hashes before changing any copy. Differing content may serve distinct environments or roles.</p>'
-            '<table><thead><tr><th>Skill</th><th>Copies</th><th>Identical Content</th><th>Paths</th></tr></thead>'
+            '<p class="muted">Package comparison covers SKILL.md, scripts, references, assets and agents. Check the numbered paths before changing any copy.</p>'
+            '<table><thead><tr><th>Skill</th><th>Copies</th><th>Same SKILL.md text</th><th>Package</th><th>Paths</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table>'
             '</section>'
         )
@@ -338,8 +357,9 @@ def render_html_report(report: dict[str, Any]) -> str:
     <div class="kpi"><div class="lbl">Log Status</div><div class="val" style="font-size:17px">{_esc(log_status)}</div><div class="sub">{_esc(log_sub)}</div></div>
   </section>
 
-  {root_html}
+  {findings_html}
   {dup_html}
+  {root_html}
 
   <section class="panel">
     <h2>Top Skills by Resident Catalog Cost</h2>

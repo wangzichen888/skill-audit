@@ -1,8 +1,8 @@
 # skill-audit
 
-An offline, read-only CLI for listing Agent Skills, comparing same-name copies, and checking `SKILL.md` metadata across directories.
+Find missing local resources and compare copies of Agent Skills across directories. This offline, read-only CLI checks `SKILL.md` metadata and shows which files differ between installations.
 
-Version `0.2.1` requires **Python 3.10+** and has **zero mandatory third-party dependencies**.
+Version `0.3.0` requires **Python 3.10+** and has **zero mandatory third-party dependencies**.
 
 ## Install
 
@@ -32,41 +32,36 @@ skill-audit scan examples/skills
 skill-audit scan examples/skills --format json
 ```
 
-Actual output from `skill-audit scan examples/skills`:
+The summary shows separate counts for items to review, advisory notes and same-name groups. Open the findings first. Each rule lists all affected files even when the token ranking only shows 15. Without optional PyYAML, the fallback parser also adds a validation advisory.
 
-```markdown
-# Skill Audit Report
+## Comparing two installations
 
-## Summary
-- **Discovered skill files**: `5` (unique names: `5`, tokenizer: `heuristic`)
-- **Estimated resident catalog inventory**: `106` tok (sum across discovered roots — NOT a guaranteed single-turn bill)
-- **Estimated on-demand body inventory**: `149` tok
-- **Thresholds**: collision=`0.2`, resident>`120`, body>`2500` / <`40`
-- **Candidate funnel**: `10` pairs -> `1` recalled (text=`1`, policy=`1`) -> `1` selected (family_capped=`0`, top_k_capped=`0`)
-- **Log analysis status**: `not_analyzed` (`--logs` not provided)
-
-## Top Skills by Resident Catalog Cost
-| Skill | Resident Tok | Body Tok | Loads (by path) | Warnings |
-| :--- | ---: | ---: | ---: | :--- |
-| `conventional-commits` | 24 | 32 | - | short\_body\(32tok&lt;40\) |
-| `python-linter-check` | 23 | 29 | - | short\_body\(29tok&lt;40\) |
-| `git-commit-helper` | 22 | 30 | - | short\_body\(30tok&lt;40\) |
-| `paper-pdf-digest` | 20 | 29 | - | short\_body\(29tok&lt;40\) |
-| `pdf-reader` | 17 | 29 | - | short\_body\(29tok&lt;40\) |
-
-## Candidate Pairs (Text Overlap + Opposing Policy Recall)
-| Pair | Score | Channels | Desc Cos | Desc Jac | Shared Keywords |
-| :--- | ---: | :--- | ---: | ---: | :--- |
-| `conventional-commits` <-> `git-commit-helper` | 0.273 | `text_overlap,opposing_policy` | 0.276 | 0.214 | git, commit, messages |
+```bash
+skill-audit scan ./project-skills ./global-skills
 ```
 
-With `--format json`, the default output omits full `SKILL.md` bodies (pass `--include-body` to include them).
+For example, suppose both copies of `convert` have the same instructions, but only the first contains the linked script. The report would include these lines (paths and hash abbreviated).
+
+```text
+### convert — package different (SKILL.md text same)
+- #1 project-skills/convert/SKILL.md
+- #2 global-skills/convert/SKILL.md
+- scripts/run.py (missing in some copies) — #1 8cde…, #2 missing
+```
+
+Check the second installation against its source before replacing anything. Two packages can match and still share a broken link.
+
+- **Comparison scope.** For same-name groups, the CLI compares file paths and bytes of `SKILL.md` and regular files under `scripts/`, `references/`, `assets/` and `agents/`. It skips `.git` and `__pycache__`. Empty directories, permissions, dependencies and other top-level files are outside this comparison. The scanner never runs packaged scripts.
+- **Coverage.** Each copy has a 10,000-entry and 256 MiB comparison budget. Resource links, junctions, special files, unreadable files and budget limits produce explicit skips. A confirmed difference takes precedence over skips. Check both the status and the skipped list.
+- **References.** Simple relative Markdown links in the body are checked within the package. Custom URI schemes, absolute targets and fenced examples are ignored. Parent paths and linked targets are unverified. A missing literal inline path such as `scripts/run.py` is advisory because it may describe a generated file. These checks do not parse arbitrary commands or resolve all Markdown syntax.
+- **JSON.** `duplicate_groups[].identical_content` still compares normalized entry text. Use `package.status` (`identical`, `different` or `incomplete`) for the scoped byte comparison. `package.differences[].copies` follows the group’s `paths` order and contains SHA-256 hashes, `missing` or `unchecked`. `package.skipped` and `package.shared_entry_files` use one-based copy numbers. Each skill's `warning_lines` maps distinct body warnings to their first physical line.
+- **Privacy.** JSON omits full bodies by default (`--include-body` opts in). Reports contain local paths and metadata. Review them before sharing.
 
 ## What the Core CLI Does
 
 - **Multi-root inventory**: scans one or more directories while skipping common backup, cache, and marketplace folders by default (override with `--include-backups` or `--include-dir`).
-- **Duplicate copy comparison**: groups same-name `SKILL.md` files across paths with content hashes and reports `identical_content: true` vs diverging copies.
-- **Metadata diagnostics**: checks YAML frontmatter, duplicate keys, missing `name` or `description`, and configurable length warnings (`120` / `2500` / `40`).
+- **Duplicate copy comparison**: groups same-name entries, identifies shared entry files and compares bundled resources separately from the instructions.
+- **Metadata & hygiene diagnostics**: checks YAML frontmatter, duplicate keys, missing `name` or `description`, configurable length warnings (`120` / `2500` / `40`), broken relative Markdown links, hardcoded personal home paths, and high-confidence secret leaks (without echoing usernames or secret values).
 - **Safe read-only outputs**: Markdown (`--format md`, default) and JSON (`--format json`) to stdout or `--out`. Input overwrite protection blocks writing over any input file, any existing file inside protected input directories (including excluded subdirectories like `backup/`), existing directories, and hardlinks, failing closed on identity-check errors.
 - **Default offline behavior**: default `--tokenizer heuristic` performs pure-local token estimation with zero downloads; default `--provider none` lists candidate pairs without calling any classifier or model.
 
@@ -92,6 +87,8 @@ All entries below are kept for compatibility and are **not** required for static
 - **Other known limits**: multi-line YAML `description` line mapping may be offset; non-adjacent negations exceed simple regex rules; Markdown escaping keeps literal backslashes on Windows paths for CommonMark safety. Primarily tested on Windows (CP936 and UTF-8); Linux runtime testing, non-elevated Windows symlinks, and installed `tiktoken` cold/warm caches are not yet verified.
 
 ## Testing
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the offline test suite and an isolated install smoke test across **Ubuntu, macOS, and Windows** on Python **3.10, 3.12, and 3.13**.
 
 ```bash
 PYTHONPATH=src python -B -m unittest discover -s tests -v

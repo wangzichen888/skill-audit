@@ -867,5 +867,69 @@ class TestP0PolicyHintPrecompute(unittest.TestCase):
             self.assertTrue(p1.exists())
 
 
+class TestSkillHygieneLinter(unittest.TestCase):
+    def test_broken_relative_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sdir = t / "my-skill"
+            (sdir / "scripts").mkdir(parents=True)
+            (sdir / "scripts" / "run.py").write_text("print('ok')\n", encoding="utf-8")
+            body = (
+                "See [runner](./scripts/run.py) and [missing](./references/guide.md).\n"
+                "Ignore [web](https://example.com), [anchor](#usage), [tpl]({var}/a.md), "
+                "`[inline](./nope_inline.md)`.\n"
+                "```\n[fenced](./nope_fenced.md)\n```\n"
+            )
+            p = _write_skill(t, "my-skill/SKILL.md", "my-skill", "desc", body)
+            info = scanner.load_skill(p)
+            link_warns = [w for w in info.warnings if w.startswith("broken_relative_link:")]
+            self.assertEqual(link_warns, ["broken_relative_link:./references/guide.md"])
+
+    def test_hardcoded_local_paths_and_placeholders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            p_win = _write_skill(t, "win/SKILL.md", "win", "desc", r"Read C:\Users\zchen99\secret\notes.md")
+            p_mac = _write_skill(t, "mac/SKILL.md", "mac", "desc", "Read /Users/jdoe42/work/file.txt")
+            p_lin = _write_skill(t, "lin/SKILL.md", "lin", "desc", "Read /home/ksmith88/data.csv")
+            p_ph = _write_skill(
+                t, "ph/SKILL.md", "ph", "desc",
+                r"Examples: /Users/username/app, /home/demo/app, C:\Users\example\app",
+            )
+            for p, secret_name in ((p_win, "zchen99"), (p_mac, "jdoe42"), (p_lin, "ksmith88")):
+                warns = scanner.load_skill(p).warnings
+                self.assertIn("hardcoded_local_path", warns)
+                self.assertFalse(any(secret_name in w for w in warns))
+            self.assertNotIn("hardcoded_local_path", scanner.load_skill(p_ph).warnings)
+
+    def test_secret_leaks_and_placeholders_no_echo(self):
+        fake_ghp = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1"
+        fake_pat = "github_pat_" + "11ABCDEFG_abcdefghij123456"
+        fake_aws = "AKIA" + "Z9Y8X7W6V5U4T3S2"
+        fake_sk = "sk-" + "AbCdEfGhIjKlMnOpQrStUvWxYz12"
+        ph_sk = "sk-" + "xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        ph_test = "sk-" + "test_1234567890abcdefghijklmn"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            p_bad = _write_skill(
+                t, "bad/SKILL.md", "bad", "desc",
+                f"Tokens: {fake_ghp} {fake_pat} {fake_aws} {fake_sk}",
+            )
+            p_ok = _write_skill(t, "ok/SKILL.md", "ok", "desc", f"Placeholders: {ph_sk} {ph_test}")
+            warns_bad = scanner.load_skill(p_bad).warnings
+            for expected in (
+                "possible_secret_leak:github_token",
+                "possible_secret_leak:github_pat",
+                "possible_secret_leak:aws_access_key",
+                "possible_secret_leak:api_key",
+            ):
+                self.assertIn(expected, warns_bad)
+            # Secret values MUST NOT be echoed into warnings
+            joined = " ".join(warns_bad)
+            for raw_sec in (fake_ghp, fake_pat, fake_aws, fake_sk):
+                self.assertNotIn(raw_sec, joined)
+            warns_ok = scanner.load_skill(p_ok).warnings
+            self.assertFalse(any(w.startswith("possible_secret_leak:") for w in warns_ok))
+
+
 if __name__ == "__main__":
     unittest.main()
